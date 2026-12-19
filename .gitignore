@@ -1,0 +1,14 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Search results and GUI state: these contain your own video frames and clips
+found/
+found*/
+gui/data/
+
+# Local tooling / OS
+.claude/
+.DS_Store
+*.fmindex.npz
