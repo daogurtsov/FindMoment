@@ -14,6 +14,9 @@ video, frame or prompt ever leaves your computer (the CLIP model is downloaded o
 It was built for large folders of security-camera clips (tens of thousands of one-minute files), so it
 caches embeddings: the first scan of a video is the slow one, every later search over it takes seconds.
 
+![FindMoment web GUI: filters, live runs and history, results grid with previews](docs/screenshot.png)
+*The web GUI: filters, live runs and history, and a results grid with previews.*
+
 ## Features
 
 - **Semantic text search** over video frames (CLIP ViT-B/32), e.g. "a red car", "someone opening the fridge", "snowy street at night".
