@@ -174,6 +174,7 @@
 
       <fieldset class="field"><legend>Recorded between dates <i>(optional)</i></legend>
         <div class="row"><input type="date" name="date_from"><span>to</span><input type="date" name="date_to"></div>
+        <button class="btn small primary" type="submit" style="align-self:flex-start;margin-top:4px">Search</button>
       </fieldset>
 
       <fieldset class="field"><legend>Time of day <i>(optional, every day)</i></legend>
@@ -492,13 +493,13 @@ function syncMode() {
 form.addEventListener("input", () => { syncMode(); try { localStorage.setItem("fm.form", JSON.stringify(readForm())); } catch {} });
 form.addEventListener("submit", async e => {
   e.preventDefault();
-  const err = $("#formError"), btn = $("#submit");
-  err.textContent = ""; btn.disabled = true;
+  const err = $("#formError"), btns = form.querySelectorAll('button[type="submit"]');
+  err.textContent = ""; btns.forEach(b => { b.disabled = true; });
   try {
     const r = await api("/api/runs", { method: "POST", body: JSON.stringify(readForm()) });
     runs.set(r.id, r); selected = r.id; scheduleRender();
   } catch (ex) { err.textContent = ex.message; }
-  btn.disabled = false;
+  btns.forEach(b => { b.disabled = false; });
 });
 
 // ------------------------------------------------------------------ folder picker
