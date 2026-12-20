@@ -362,6 +362,7 @@ def main():
         hits = hits[:20]
 
     run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "run.json").write_text(json.dumps({"prompt": args.text, "folder": str(args.folder.resolve())}))
     emit("stage", name="exporting")
     saved = 0
     for rank, (s, vi, t) in enumerate(hits, 1):

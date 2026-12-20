@@ -106,11 +106,17 @@ def import_existing():
                             "offset": offset, "jpg": f.name, "mp4": f.stem + ".mp4"})
         if not results:
             continue
+        text, folder = m[3].replace("-", " "), ""  # folder names only keep a shortened prompt
+        try:  # newer runs record the full prompt next to their results
+            meta = json.loads((d / "run.json").read_text())
+            text, folder = str(meta.get("prompt") or text), str(meta.get("folder") or "")
+        except (OSError, ValueError):
+            pass
         created = datetime.strptime(m[1] + m[2], "%Y%m%d%H%M%S").timestamp()
         rid = m[4] or secrets.token_hex(4)
         while rid in RUNS:
             rid = secrets.token_hex(4)
-        RUNS[rid] = {"id": rid, "params": {"text": m[3].replace("-", " ")}, "imported": True, "status": "done",
+        RUNS[rid] = {"id": rid, "params": {"text": text, "folder": folder}, "imported": True, "status": "done",
                      "stage": None, "progress": None, "export": None, "results": results, "run_dir": key,
                      "created": created, "started": created, "finished": created, "error": None, "log": [],
                      "cache": None, "videos": None, "saved": len(results)}

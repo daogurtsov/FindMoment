@@ -75,8 +75,8 @@
   .run { text-align: left; width: 100%; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; cursor: pointer; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 6px; }
   .run:hover { border-color: var(--muted); }
   .run.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-  .run .top { display: flex; gap: 8px; align-items: center; }
-  .run .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .run .top { display: flex; gap: 8px; align-items: flex-start; }
+  .run .name { font-weight: 600; flex: 1; min-width: 0; overflow-wrap: anywhere; }  /* full prompt, wrapped, never cut */
   .run .meta { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .badge { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; padding: 2px 7px; border-radius: 99px; color: #fff; background: var(--cancel); flex: none; }
   .badge.running { background: var(--run); } .badge.done { background: var(--done); }
@@ -87,6 +87,8 @@
   @keyframes slide { from { margin-left: 0; } to { margin-left: 65%; } }
   .runs-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
   .runs-head h2 { margin: 0; }
+  .pchips { display: flex; flex-wrap: wrap; gap: 4px; }
+  .pchip { font-size: 11px; padding: 1px 7px; border-radius: 99px; background: var(--bg); border: 1px solid var(--line); color: var(--muted); }
   .group { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; margin: 6px 2px 0; }
   .radio { display: flex; gap: 8px; align-items: flex-start; padding: 6px 0; }
   .radio input { margin-top: 3px; }
@@ -304,11 +306,15 @@ function summaryChips(p) {
   if (p.date_from || p.date_to) c.push(`${p.date_from || "…"} → ${p.date_to || "…"}`);
   if (p.time_from) c.push(`${p.time_from}–${p.time_to}`);
   if (p.sampling != null) c.push(p.sampling_mode === "rate" ? `${p.sampling} frame/s` : `every ${p.sampling} s`);
+  if (p.pad != null) c.push(`clip ±${p.pad} s`);
+  if (p.min_gap != null) c.push(`gap ≥ ${p.min_gap} s`);
   if (p.no_cache) c.push("no cache");
   if (p.hw) c.push("hardware decode");
   return c;
 }
-const chipsFor = r => r.imported ? ["imported from an earlier run"] : summaryChips(r.params);
+const chipsFor = r => r.imported
+  ? [...(r.params.folder ? [basename(r.params.folder)] : []), "imported from an earlier run"]
+  : summaryChips(r.params);
 const isActive = r => r.status === "running" || r.status === "queued";
 const fmtWhen = t => new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
@@ -319,12 +325,12 @@ function runCard(r) {
   if (r.status === "done") meta = `${r.saved ?? r.results.length} results · ${fmtWhen(r.created)}` + (r.imported ? "" : ` · ${fmtDur(elapsed(r))}`);
   else if (isActive(r)) meta = `${pi.text} · ${fmtDur(elapsed(r))}`;
   else meta = `${r.error || r.status} · ${fmtWhen(r.created)}`;
-  const second = r.imported ? "imported from an earlier run" : `${basename(r.params.folder)} · ${summaryChips(r.params).slice(1, 3).join(" · ")}`;
+  const chips = chipsFor(r);
   return h("button", { class: "run" + (r.id === selected ? " sel" : ""), onclick: () => select(r.id), type: "button" },
     h("div", { class: "top" }, h("div", { class: "name", text: r.params.text }), h("span", { class: "badge " + r.status, text: r.status })),
+    h("div", { class: "pchips" }, chips.map((t, i) => h("span", { class: "pchip", text: t, title: i === 0 && r.params.folder ? r.params.folder : null }))),
     pi ? h("div", { class: "bar" + (pi.pct == null ? " indet" : "") }, h("div", { style: pi.pct == null ? "" : `width:${pi.pct}%` })) : null,
-    h("div", { class: "meta", text: meta }),
-    h("div", { class: "meta", text: second }));
+    h("div", { class: "meta", text: meta }));
 }
 
 function renderRuns() {
