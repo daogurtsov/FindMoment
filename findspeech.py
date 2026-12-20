@@ -210,15 +210,26 @@ class Transcriber:
     """Whisper through faster-whisper, tuned for quiet surveillance audio.
 
     Pass 1 runs with voice-activity detection (accurate timestamps, no invented words in silence).
-    Silero VAD misses very short isolated words ("milk"), so pass 2 re-checks loud stretches that
-    pass 1 skipped, without VAD but with stricter confidence limits.
-    """
+    Silero VAD misses very short isolated words ("milk"), so a recovery pass re-checks loud stretches
+    that pass 1 skipped, without VAD but with stricter confidence limits.
 
-    def __init__(self, model_name, langs, prompt, threads):
+    Speed settings (they do not change what is stored, only how fast it is found):
+      beam      5 = Whisper's default; 1 = greedy decoding (about 2x faster, but changes about half of the words
+                on noisy audio, so it is opt-in)
+      recovery  "batch": all skipped loud stretches of a clip are packed into one buffer and decoded together
+                (Whisper always processes a full 30 s window, so one call per stretch wasted most of the time);
+                "each": one call per stretch (the old behaviour); "off": no recovery pass
+    """
+    MAX_BUFFER = 28.0      # seconds of sound packed into one recovery buffer
+    GAP = 0.8              # seconds of silence between stretches inside a buffer
+
+    def __init__(self, model_name, langs, prompt, threads, beam=5, recovery="batch", device="cpu", fallback=False):
         from faster_whisper import WhisperModel
         self.name, self.langs, self.prompt = model_name, langs, prompt
-        # CTranslate2 has no stable Apple-GPU backend; int8 on the CPU is its fast path on a Mac.
-        self.model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads)
+        self.beam, self.recovery, self.fallback = beam, recovery, fallback
+        # int8 on the CPU is CTranslate2's fast path there; the Apple GPU backend is experimental (float16)
+        self.model = WhisperModel(model_name, device=device, cpu_threads=threads,
+                                  compute_type="float16" if device == "mps" else "int8")
 
     def language_for(self, audio):
         """One language for the whole clip: the only one allowed, else the most likely (of the allowed).
@@ -240,48 +251,77 @@ class Transcriber:
             return ranked[0][0] if ranked else self.langs[0]
         return ranked[0][0] if ranked else None
 
-    def _pass(self, audio, offset, lang, vad, clamp=None):
-        """-> (detected language, [segments of [(start, end, word, prob)]], speech seconds).
-
-        `clamp` = (start, end) of the loud region this slice came from: Whisper's word times are
-        coarse for one short word in a short slice, so they are snapped into the region.
-        """
-        segments, info = self.model.transcribe(
+    def _decode(self, audio, lang, vad):
+        return self.model.transcribe(
             audio, language=lang, word_timestamps=True, vad_filter=vad,
             vad_parameters={"min_silence_duration_ms": 500} if vad else None,
-            condition_on_previous_text=False, initial_prompt=self.prompt or None)
+            condition_on_previous_text=False, initial_prompt=self.prompt or None, beam_size=self.beam,
+            # no temperature fallback: on noise it re-decodes the same audio up to six times for nothing
+            temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0) if self.fallback else 0.0)
+
+    @staticmethod
+    def _keep(seg, vad):
+        """Drop segments that look like noise or like Whisper's usual inventions."""
+        strict_ok = vad or (seg.no_speech_prob <= 0.5 and seg.avg_logprob >= -1.0)
+        junk = seg.no_speech_prob > 0.7 and seg.avg_logprob < -1.0
+        invented = norm(seg.text) in {norm(h) for h in HALLUCINATIONS} and seg.avg_logprob < -0.4
+        return strict_ok and not junk and not invented and seg.avg_logprob >= -1.6
+
+    def _pass(self, audio, lang, vad):
+        """-> (detected language, [(segment, [(start, end, word, prob)])], speech seconds), times within `audio`."""
+        segments, info = self._decode(audio, lang, vad)
         out, speech = [], 0.0
         for seg in segments:
-            strict_ok = vad or (seg.no_speech_prob <= 0.5 and seg.avg_logprob >= -1.0)
-            junk = seg.no_speech_prob > 0.7 and seg.avg_logprob < -1.0
-            invented = norm(seg.text) in {norm(h) for h in HALLUCINATIONS} and seg.avg_logprob < -0.4
-            if junk or invented or seg.avg_logprob < -1.6 or not strict_ok:
+            if not self._keep(seg, vad):
                 continue
-            words = [(offset + float(w.start), offset + float(w.end), w.word.strip(), float(w.probability))
+            words = [(float(w.start), float(w.end), w.word.strip(), float(w.probability))
                      for w in (seg.words or []) if vad or w.probability >= 0.25]
-            if clamp:
-                lo, hi = clamp
-                words = [(min(max(s0, lo), hi), min(max(e0, lo), hi), w, p) for s0, e0, w, p in words]
             if words:
                 out.append(words)
                 speech += max(0.0, seg.end - seg.start)
         return info.language, out, speech
 
+    def _recover(self, audio, lang, covered):
+        """Words in loud stretches that pass 1 skipped -> ([word lists], speech seconds)."""
+        todo = [r for r in loud_regions(audio)
+                if r[1] - r[0] >= 0.2 and not any(r[0] < ce and r[1] > cs for cs, ce in covered)]
+        if self.recovery == "each":
+            todo = todo[:10]                                  # the old per-stretch behaviour, capped
+            groups = [[(r, 0.0)] for r in todo]
+        else:
+            todo, groups, cur, used = todo[:40], [], [], 0.0
+            for r in todo:
+                length = r[3] - r[2]
+                if cur and used + length + self.GAP > self.MAX_BUFFER:
+                    groups.append(cur); cur, used = [], 0.0
+                cur.append((r, used)); used += length + self.GAP
+            if cur:
+                groups.append(cur)
+        found, speech = [], 0.0
+        for group in groups:
+            pieces = []
+            for (raw_s, raw_e, ps, pe), _ in group:
+                pieces += [audio[int(ps * SAMPLE_RATE):int(pe * SAMPLE_RATE)], np.zeros(int(self.GAP * SAMPLE_RATE), np.float32)]
+            _, segs, sp = self._pass(np.concatenate(pieces), lang, vad=False)
+            speech += sp
+            for words in segs:          # map buffer time back to clip time, one word list per stretch
+                per = collections.defaultdict(list)
+                for s0, e0, w, p in words:
+                    i = max((i for i, (_, off) in enumerate(group) if off <= s0), default=0)
+                    (raw_s, raw_e, ps, _), off = group[i]
+                    mapped = lambda t: min(max(ps + t - off, raw_s), raw_e)   # snapped into the stretch
+                    per[i].append((mapped(s0), mapped(e0), w, p))
+                found += [per[i] for i in sorted(per)]
+        return found, speech
+
     def run(self, audio):
         """-> (language, speech seconds, [(segment, start, end, word, probability)])."""
         lang = self.language_for(audio)
-        detected, segs, speech = self._pass(audio, 0.0, lang, vad=True)
+        detected, segs, speech = self._pass(audio, lang, vad=True)
         lang = lang or detected
-        covered = [(w[0] - 0.3, w[1] + 0.3) for seg in segs for w in seg]
-        recovered = 0
-        for raw_s, raw_e, ps, pe in loud_regions(audio):
-            if recovered >= 10:
-                break                                     # a very noisy clip: don't spend minutes on it
-            if raw_e - raw_s < 0.2 or any(raw_s < ce and raw_e > cs for cs, ce in covered):
-                continue                                  # too brief to be a word, or pass 1 already heard it
-            recovered += 1
-            lng, extra, sp = self._pass(audio[int(ps * SAMPLE_RATE):int(pe * SAMPLE_RATE)], ps,
-                                        lang, vad=False, clamp=(raw_s, raw_e))
+        if self.recovery != "off":
+            covered = [(w[0] - 0.3, w[1] + 0.3) for seg in segs for w in seg]
+            extra, sp = self._recover(audio, lang, covered)
             segs += extra
             speech += sp
         segs.sort(key=lambda seg: seg[0][0])
@@ -393,6 +433,15 @@ def build_parser():
                     help="ignore saved transcripts: transcribe everything again and save nothing")
     ap.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE, help=f"cache folder (default: {DEFAULT_CACHE})")
     ap.add_argument("--threads", type=int, default=0, help="CPU threads for Whisper (default: all cores, max 8)")
+    ap.add_argument("--device", choices=["cpu", "mps"], default="cpu",
+                    help="cpu (default) or mps = Apple GPU: about 10x faster and leaves the CPU free, but experimental "
+                         "(float16), and its transcripts differ from the CPU's")
+    ap.add_argument("--beam", type=int, default=5,
+                    help="decoding beam size: 5 = Whisper's default (default); 1 = greedy, about 2x faster but it "
+                         "changes about half of the words on noisy audio")
+    ap.add_argument("--recovery", choices=["batch", "each", "off"], default="batch",
+                    help="second pass for short words that voice detection skips: batch (default, fast), "
+                         "each (one call per sound, slow), off (fastest, may miss isolated short words)")
     ap.add_argument("--run-dir", type=Path, default=None, help="save this run's results exactly here")
     ap.add_argument("--events", action="store_true", help="print progress and results as JSON lines (for the GUI)")
     return ap
@@ -420,7 +469,7 @@ def index_videos(videos, store, keys, args, langs):
         if transcriber is None:
             emit("stage", name="loading model")
             try:
-                transcriber = Transcriber(args.model, langs, args.vocab, threads)
+                transcriber = Transcriber(args.model, langs, args.vocab, threads, args.beam, args.recovery, args.device)
             except Exception as e:  # noqa: BLE001 - nothing can be transcribed without the model
                 sys.exit(f"Could not load the Whisper model '{args.model}': {type(e).__name__}: {e}\n"
                          f"Check the model name and the internet connection (models are downloaded on first use).")

@@ -43,6 +43,7 @@ LOCK = threading.RLock()
 RUNS = {}        # run id -> JSON-able dict, in creation order
 PROCS = {}       # run id -> Popen
 CANCELLED = set()
+SHUTDOWN = False  # set while the server stops: searches killed then are 'interrupted', not 'failed'
 DISMISSED = set()  # result folders the user removed from the history; never re-imported
 SUBS = []        # SSE subscribers: queue.Queue of (event, json string)
 LAST_PUB = {}
@@ -69,7 +70,7 @@ def load():
         DISMISSED.update(data.get("dismissed", []))
     for r in runs:
         if r.get("status") in ("running", "queued", "paused"):
-            r["status"], r["error"], r["finished"] = "interrupted", "The server was restarted during this run", time.time()
+            r["status"], r["error"], r["finished"] = "interrupted", "The server was stopped during this run. Press Restart to continue it.", time.time()
         RUNS[r["id"]] = r
 
 
@@ -192,6 +193,13 @@ def build_args(p):
         if vocab:
             opts += ["--vocab", vocab]
             norm["vocab"] = vocab
+        speed = p.get("speed") if p.get("speed") in ("accurate", "fast", "gpu") else "accurate"
+        if speed == "fast":
+            opts += ["--beam", "1"]
+        elif speed == "gpu":
+            opts += ["--device", "mps"]
+        if speed != "accurate":
+            norm["speed"] = speed
         if p.get("match") == "exact":
             opts += ["--match", "exact"]
             norm["match"] = "exact"
@@ -332,6 +340,8 @@ def _watch(run, proc):
     for t in readers:
         t.join(timeout=5)
     with LOCK:
+        if SHUTDOWN:  # the server is stopping and has already recorded this run as interrupted
+            return
         run["finished"] = time.time()
         run["paused_at"] = None
         run["stage"] = None
@@ -341,7 +351,7 @@ def _watch(run, proc):
             run["status"] = "done"
         else:
             run["status"] = "failed"
-            msgs = [l for l in run["log"] if not l.lower().startswith("warning")]
+            msgs = [l for l in run["log"] if "warning" not in l.lower()]
             run["error"] = (msgs or run["log"] or [f"The search process exited with code {rc}"])[-1]
         PROCS.pop(run["id"], None)
         save()
@@ -663,8 +673,15 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        global SHUTDOWN
         with LOCK:
+            SHUTDOWN = True
             procs = list(PROCS.values())
+            for r in RUNS.values():  # what the stopped searches had saved stays; they can be restarted
+                if r["status"] in ("running", "queued", "paused"):
+                    r.update(status="interrupted", stage=None, paused_at=None, finished=time.time(),
+                             error="The server was stopped during this run. Press Restart to continue it.")
+            save()
         for p in procs:  # don't leave searches running after the GUI stops
             if p.poll() is None:
                 _kill_group(p)

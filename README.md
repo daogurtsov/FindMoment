@@ -118,7 +118,23 @@ fuzzy matching and `--vocab "names, unusual words"` help. Search results are onl
 
 Notes: type the words in the language that is spoken; naming it with `--lang` is faster and more accurate;
 `--model` trades speed for accuracy (`small` is the default; Hebrew and noisy audio benefit from larger models).
-Transcribing is CPU-bound: expect on the order of minutes per hour of footage that contains real sound.
+### Speed
+
+Transcribing is the slow part: expect minutes per hour of footage that contains real sound, and much more in
+daytime hours with a lot of noise. Measured on 13 sound-bearing daytime clips (`small` model, Apple M1):
+
+| Setting | Time per clip | Notes |
+|---|---|---|
+| default (`--beam 5 --recovery batch`) | about 2/3 of the old pace | keeps 95% of the confident words of the previous setup |
+| `--beam 1` (greedy) | about 3.5x faster than the old pace | changes roughly half of the words on noisy audio |
+| `--device mps` (Apple GPU) | about 10x faster, CPU stays free | experimental; float16, different words than the CPU |
+| `--recovery off` | fastest, but may miss isolated short words | |
+
+Accuracy is not simply better or worse between these modes: on clean synthetic speech they all recover 46 to 48
+of 48 spoken test words, but on real noisy audio the transcripts differ, and without reference transcripts
+of your footage I cannot say which is closer to the truth. Transcripts from different modes share one cache.
+Other levers: a smaller `--model` (`base`, `tiny`), a narrower `-d` / `-t` window, and `--index only` to prepare
+transcripts ahead of time.
 
 ## Web GUI
 

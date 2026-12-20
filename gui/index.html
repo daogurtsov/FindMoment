@@ -202,6 +202,9 @@
         <small>auto, a code such as en, ru or he, or a list such as ru,en. Naming the language is faster and more accurate.</small>
         <div class="row"><span>Model</span>
           <select name="model"><option value="tiny">tiny (fastest)</option><option value="base">base</option><option value="small" selected>small (recommended)</option><option value="medium">medium</option><option value="large-v3-turbo">large-v3-turbo (best, slow)</option></select></div>
+        <div class="row"><span>Speed</span>
+          <select name="speed"><option value="accurate">accurate (CPU)</option><option value="fast">fast (CPU, greedy decoding)</option><option value="gpu">fastest (Apple GPU, experimental)</option></select></div>
+        <small>Apple GPU is about 10× faster and leaves the CPU free; fast CPU roughly halves the time. Both change some recognised words on noisy audio.</small>
         <div class="row"><span>Matching</span>
           <select name="match"><option value="fuzzy">tolerate recognition errors</option><option value="exact">exact words only</option></select></div>
         <label class="check"><input type="checkbox" name="all_terms"><span><b>Every comma-separated term must be said</b><br><small>within <input type="number" class="inline-num" name="window" value="30" min="1" max="3600"> seconds of each other</small></span></label>
@@ -379,6 +382,8 @@ function summaryChips(p) {
     if (p.index !== "only") c.push(`best ${p.num}`);
     if (p.lang) c.push(`language ${p.lang}`);
     if (p.model) c.push(`model ${p.model}`);
+    if (p.speed === "fast") c.push("fast (greedy)");
+    if (p.speed === "gpu") c.push("Apple GPU");
     if (p.match === "exact") c.push("exact words");
     if (p.all_terms) c.push(`all terms within ${p.window} s`);
     if (p.vocab) c.push(`names: ${p.vocab}`);
@@ -405,8 +410,16 @@ function actionButtons(r, extra = "") {
     r.status === "running" ? mk("Pause", "", () => runAction(r.id, "pause")) : null,
     r.status === "paused" ? mk("Resume", "primary", () => runAction(r.id, "resume")) : null,
     isActive(r) ? mk("Cancel", "danger", () => runAction(r.id, "cancel")) : null,
+    ["interrupted", "failed", "cancelled"].includes(r.status) ? mk("Restart", "primary", () => restartRun(r)) : null,
     mk("Delete…", extra, () => openDelete(r)),
   ].filter(Boolean);
+}
+// start the same search again right away; work already saved (frames or transcripts) is reused, so it resumes quickly
+async function restartRun(r) {
+  try {
+    const nr = await api("/api/runs", { method: "POST", body: JSON.stringify(r.params) });
+    runs.set(nr.id, nr); selected = nr.id; scheduleRender();
+  } catch (ex) { alert(ex.message); }
 }
 const fmtWhen = t => new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
@@ -502,7 +515,7 @@ function renderDetail() {
   const running = isActive(r);
   D.actions.replaceChildren(...[
     ...actionButtons(r).slice(0, -1),
-    h("button", { class: "btn small", type: "button", onclick: () => loadParams(r.params) }, "Run again with these settings"),
+    h("button", { class: "btn small", type: "button", onclick: () => loadParams(r.params) }, "Edit settings…"),
     r.results.length ? h("button", { class: "btn small", type: "button", onclick: () => api(`/api/runs/${r.id}/reveal`, { method: "POST" }).catch(alert) }, "Show in Finder") : null,
     actionButtons(r).slice(-1)[0],
   ].filter(Boolean));
@@ -596,7 +609,7 @@ document.addEventListener("keydown", e => {
 
 // ------------------------------------------------------------------ form
 const form = $("#form");
-const FIELDS = ["engine", "lang", "model", "match", "all_terms", "window", "index", "vocab",
+const FIELDS = ["engine", "speed", "lang", "model", "match", "all_terms", "window", "index", "vocab",
                 "text", "folder", "mode", "num", "threshold", "max", "date_from", "date_to", "time_from", "time_to",
                 "sampling", "sampling_mode", "pad", "min_gap", "no_cache", "hw"];
 
