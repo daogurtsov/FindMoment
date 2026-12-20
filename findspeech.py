@@ -43,7 +43,7 @@ import common
 from common import (DEFAULT_CACHE, cut_clip, dedupe, emit, ffmpeg_exe, find_videos, parse_dates, parse_range,
                     recording_start, save_frame, stamp)
 
-CACHE_VERSION = "s1"          # bump when transcription settings change, to invalidate old transcripts
+CACHE_VERSION = "s2"          # bump when transcription settings change, to invalidate old transcripts
 SAMPLE_RATE = 16000
 SOUND_DB = -40.0              # a 0.4 s window louder than this (dBFS) counts as "some sound"
 MAX_WORD_GAP = 2.0            # seconds allowed between the words of a phrase
@@ -137,9 +137,10 @@ class Store:
         return self.db.execute("SELECT idx, word FROM words WHERE key=? AND seg=? ORDER BY idx", (key, seg)).fetchall()
 
 
-def video_key(video, model, lang_arg):
+def video_key(video, model, lang_arg, vocab=""):
+    """Identity of one transcript: anything that changes the text Whisper produces must be in here."""
     st = video.stat()
-    raw = f"{CACHE_VERSION}|{video.resolve()}|{st.st_mtime_ns}|{st.st_size}|{model}|{lang_arg}"
+    raw = f"{CACHE_VERSION}|{video.resolve()}|{st.st_mtime_ns}|{st.st_size}|{model}|{lang_arg}|{vocab.strip().lower()}"
     return hashlib.sha1(raw.encode()).hexdigest()
 
 
@@ -220,16 +221,24 @@ class Transcriber:
         self.model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads)
 
     def language_for(self, audio):
-        if not self.langs:
-            return None                                   # let Whisper detect it
-        if len(self.langs) == 1:
+        """One language for the whole clip: the only one allowed, else the most likely (of the allowed).
+
+        Decided once on the loud parts of the clip, so the short recovery passes cannot each guess their
+        own language from a second or two of sound (which is unreliable).
+        """
+        if self.langs and len(self.langs) == 1:
             return self.langs[0]
-        try:                                              # several allowed: best of those the model sees
-            _, _, probs = self.model.detect_language(audio, vad_filter=True)
-            ranked = [l for l, _ in sorted(probs, key=lambda x: -x[1]) if l in self.langs]
-            return ranked[0] if ranked else self.langs[0]
+        parts = [audio[int(ps * SAMPLE_RATE):int(pe * SAMPLE_RATE)] for _, _, ps, pe in loud_regions(audio)]
+        sample = np.concatenate(parts)[:30 * SAMPLE_RATE] if parts else audio[:30 * SAMPLE_RATE]
+        try:
+            _, _, probs = self.model.detect_language(sample, vad_filter=False)
         except Exception:
-            return self.langs[0]
+            return self.langs[0] if self.langs else None
+        ranked = sorted(probs, key=lambda x: -x[1])
+        if self.langs:
+            ranked = [x for x in ranked if x[0] in self.langs]
+            return ranked[0][0] if ranked else self.langs[0]
+        return ranked[0][0] if ranked else None
 
     def _pass(self, audio, offset, lang, vad, clamp=None):
         """-> (detected language, [segments of [(start, end, word, prob)]], speech seconds).
@@ -262,7 +271,7 @@ class Transcriber:
         """-> (language, speech seconds, [(segment, start, end, word, probability)])."""
         lang = self.language_for(audio)
         detected, segs, speech = self._pass(audio, 0.0, lang, vad=True)
-        lang = lang or (detected if segs else None)
+        lang = lang or detected
         covered = [(w[0] - 0.3, w[1] + 0.3) for seg in segs for w in seg]
         recovered = 0
         for raw_s, raw_e, ps, pe in loud_regions(audio):
@@ -272,14 +281,12 @@ class Transcriber:
                 continue                                  # too brief to be a word, or pass 1 already heard it
             recovered += 1
             lng, extra, sp = self._pass(audio[int(ps * SAMPLE_RATE):int(pe * SAMPLE_RATE)], ps,
-                                        lang or (self.langs[0] if self.langs else None), vad=False,
-                                        clamp=(raw_s, raw_e))
+                                        lang, vad=False, clamp=(raw_s, raw_e))
             segs += extra
             speech += sp
-            lang = lang or (lng if extra else None)
         segs.sort(key=lambda seg: seg[0][0])
         words = [(n, s, e, w, p) for n, seg in enumerate(segs) for (s, e, w, p) in seg]
-        return lang or detected, speech, words
+        return (lang or detected) if words else None, speech, words
 
 
 # ------------------------------------------------------------------ matching
@@ -410,11 +417,15 @@ def index_videos(videos, store, keys, args, langs):
             store.save_video(key, video, dur, None, args.model, 0.0, status, [])
             summary["silent"] += 1
             continue
-        try:
-            if transcriber is None:
-                emit("stage", name="loading model")
+        if transcriber is None:
+            emit("stage", name="loading model")
+            try:
                 transcriber = Transcriber(args.model, langs, args.vocab, threads)
-                emit("stage", name="transcribing", todo=len(todo), reused=summary["reused"])
+            except Exception as e:  # noqa: BLE001 - nothing can be transcribed without the model
+                sys.exit(f"Could not load the Whisper model '{args.model}': {type(e).__name__}: {e}\n"
+                         f"Check the model name and the internet connection (models are downloaded on first use).")
+            emit("stage", name="transcribing", todo=len(todo), reused=summary["reused"])
+        try:
             lang, speech, words = transcriber.run(audio)
             store.save_video(key, video, dur, lang, args.model, speech, "speech" if words else "nospeech", words)
             summary["transcribed"] += 1
@@ -440,7 +451,7 @@ def main():
     emit("start", videos=len(videos), run_dir=str(run_dir.resolve()))
 
     store = Store(":memory:" if args.no_cache else args.cache_dir / "speech.db")
-    keys = {v: video_key(v, args.model, lang_arg) for v in videos}
+    keys = {v: video_key(v, args.model, lang_arg, args.vocab) for v in videos}
 
     summary = {"reused": len(store.done_keys(keys.values())), "transcribed": 0, "silent": 0, "failed": 0, "todo": 0}
     if args.index != "off":
