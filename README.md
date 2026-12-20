@@ -1,6 +1,6 @@
 # FindMoment
 
-Search your videos by describing a moment in plain English.
+Search your videos by describing a moment in plain English, or by words that were said.
 
 ```
 findmoment.py "a person standing in the kitchen" ~/Videos --date 2026-10-29 --time 06:00-09:00 -n 10
@@ -25,6 +25,7 @@ caches embeddings: the first scan of a video is the slow one, every later search
 - **Fast:** ffmpeg decodes and downsizes frames in a background thread while the GPU embeds them (Apple Silicon / CUDA / CPU), in fp16.
 - **Embedding cache:** repeat searches over the same videos are near-instant. `--no-cache` to start fresh.
 - **Newest first:** videos are searched from the most recent to the oldest.
+- **Speech search** (`findspeech.py`): find the moment someone said a word or phrase, using Whisper. Works in many languages, same filters and same frame + clip output. See below.
 - **Local web GUI:** start several searches at once, watch progress and status of each, preview results, keep a history.
 
 ## Install
@@ -71,6 +72,54 @@ Dates and times come from the file's modification time. The recording time in re
 10-digit unix timestamp in the file name when there is one (for example `12M55S_1793247175.mp4`), otherwise
 from modification time minus clip duration.
 
+## Search by speech
+
+```
+findspeech.py "good morning, milk" ~/Videos -d 2026-10-20..2026-10-29 -t 06:00-09:00 --lang en -n 10
+findspeech.py "молоко" ~/Videos --lang ru,en --all --window 20
+findspeech.py "" ~/Videos --index only        # only transcribe (build the index), no search
+```
+
+Audio is transcribed with [Whisper](https://github.com/SYSTRAN/faster-whisper) (word timestamps) and the
+transcripts are stored in `~/.cache/findmoment/speech.db`, so each video is transcribed once and later
+searches over it are instant (`--index off` searches only what is already transcribed). Clips with no audible
+sound are skipped without running the model. Words are matched tolerantly (`--match exact` for exact words),
+commas separate terms, `--all` requires every term within `--window` seconds. Saved moments contain the frame at
+the spoken word and a clip around it, plus the recognised sentence in `results.json`. Same `-d`, `-t`, `-n`,
+`--pad`, `--min-gap`, `--no-cache` as `findmoment.py`.
+
+### How speech search works
+
+1. **Audio.** ffmpeg decodes each video's audio to 16 kHz mono. A loudness check skips clips with no audible
+   sound (in security footage most clips are silent), so the model only runs where something could be said.
+2. **Transcription.** [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (Whisper, int8 on the CPU)
+   transcribes with voice-activity detection and records every word with its start and end time and a
+   confidence. Very short isolated words that voice-activity detection tends to miss are recovered by a
+   second pass over loud stretches, with stricter confidence limits. Segments that look like noise or typical
+   Whisper inventions ("Thank you for watching") are dropped.
+3. **Index.** Words and timestamps are stored in a local SQLite database (`speech.db`), keyed by file path,
+   size, modification time, model and language, so a changed file or a different model is transcribed afresh.
+   Progress is saved per video, so a cancelled run resumes where it stopped.
+4. **Search.** Your terms are normalised (case, accents, punctuation, Hebrew final letters) and matched
+   against the stored words, with fuzzy spelling matching unless `--match exact`. A phrase must be said as
+   consecutive words. The score is the word confidence times the match similarity.
+5. **Export.** The frame is taken at the spoken word and a clip (`--pad` seconds each side) is cut around it,
+   using the same code as the picture search. The recognised sentence is saved with the result.
+
+Everything runs locally. Whisper models are downloaded once from Hugging Face on first use
+(`small` is about 460 MB).
+
+**Languages.** Whisper is multilingual (English, Russian, Hebrew and about 100 others). It picks one language
+per clip, so a clip that mixes languages is transcribed mostly in one of them. Accuracy is best for English
+and Russian and weaker for Hebrew and noisy audio.
+
+**Limits.** Recognition on quiet 8 kHz camera audio makes mistakes, so expect some misses and some wrong hits;
+fuzzy matching and `--vocab "names, unusual words"` help. Search results are only as good as the transcripts.
+
+Notes: type the words in the language that is spoken; naming it with `--lang` is faster and more accurate;
+`--model` trades speed for accuracy (`small` is the default; Hebrew and noisy audio benefit from larger models).
+Transcribing is CPU-bound: expect on the order of minutes per hour of footage that contains real sound.
+
 ## Web GUI
 
 ```bash
@@ -79,7 +128,7 @@ from modification time minus clip duration.
 
 Standard library only, listens on `127.0.0.1` only. Every search is its own process, so you can run several
 at once. You get a filter form with a folder browser, live progress and status per run, image previews with
-clip playback, and a history of earlier runs (including result folders made from the command line) that you
+clip playback, a **By picture / By speech** switch (speech adds language, model, matching and transcript options, and highlights the recognised words), and a history of earlier runs (including result folders made from the command line) that you
 can clear, with or without deleting the files.
 
 ## How well does it work?

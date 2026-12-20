@@ -77,7 +77,7 @@
   .run.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
   .run .top { display: flex; gap: 8px; align-items: flex-start; }
   .run .name { font-weight: 600; flex: 1; min-width: 0; overflow-wrap: anywhere; }  /* full prompt, wrapped, never cut */
-  .run .meta { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .run .meta { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
   .badge { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; padding: 2px 7px; border-radius: 99px; color: #fff; background: var(--cancel); flex: none; }
   .badge.running { background: var(--run); } .badge.done { background: var(--done); }
   .badge.failed { background: var(--fail); } .badge.interrupted { background: var(--warn); }
@@ -89,6 +89,9 @@
   .runs-head h2 { margin: 0; }
   .pchips { display: flex; flex-wrap: wrap; gap: 4px; }
   .pchip { font-size: 11px; padding: 1px 7px; border-radius: 99px; background: var(--bg); border: 1px solid var(--line); color: var(--muted); }
+  .cardactions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+  .run:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .badge.paused { background: var(--warn); }
   .group { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; margin: 6px 2px 0; }
   .radio { display: flex; gap: 8px; align-items: flex-start; padding: 6px 0; }
   .radio input { margin-top: 3px; }
@@ -135,12 +138,18 @@
   .lb-bar { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
   .lb-bar .btn { background: rgba(255,255,255,.1); color: #fff; border-color: rgba(255,255,255,.25); }
   .lb-bar a.btn { text-decoration: none; }
+  .engine { align-self: stretch; display: flex; }
+  .engine label { flex: 1; text-align: center; padding: 7px 12px; }
+  .snip { padding: 0 10px 9px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; font-style: italic; }
+  mark { background: rgba(255, 200, 40, .45); color: inherit; border-radius: 3px; padding: 0 2px; font-style: normal; font-weight: 600; }
+  .lb-info .snip { color: #e8ebef; font-size: 15px; padding: 6px 0 0; }
+  input.inline-num { width: 70px; display: inline-block; padding: 2px 6px; }
 </style>
 </head>
 <body>
 <header class="top">
   <div class="brand">FindMoment</div>
-  <div class="tag">Search your videos by describing a moment</div>
+  <div class="tag">Find a moment in your videos: describe it, or search for words that were said</div>
   <div class="conn" id="conn">connecting…</div>
 </header>
 
@@ -149,9 +158,14 @@
     <form id="form" class="card" autocomplete="off">
       <h2>New search</h2>
 
-      <label class="field"><span>What are you looking for?</span>
+      <div class="seg engine" role="group" aria-label="Search mode">
+        <input type="radio" name="engine" value="picture" id="eng-pic" checked><label for="eng-pic">By picture</label>
+        <input type="radio" name="engine" value="speech" id="eng-sp"><label for="eng-sp">By speech</label>
+      </div>
+
+      <label class="field"><span id="textLabel">What are you looking for?</span>
         <textarea name="text" rows="2" placeholder="a person standing in the kitchen" required></textarea>
-        <small>A short, photo-style description in English works best.</small>
+        <small id="textHint">A short, photo-style description in English works best.</small>
       </label>
 
       <div class="field"><span>Videos folder</span>
@@ -160,7 +174,7 @@
       </div>
 
       <fieldset class="field"><legend>Results</legend>
-        <div class="seg">
+        <div class="seg" data-only="picture">
           <input type="radio" name="mode" value="num" id="mode-num" checked><label for="mode-num">Best matches</label>
           <input type="radio" name="mode" value="threshold" id="mode-th"><label for="mode-th">Above a score</label>
         </div>
@@ -182,7 +196,27 @@
         <small>An evening range like 22:00 to 02:00 wraps past midnight.</small>
       </fieldset>
 
-      <fieldset class="field"><legend>Sampling</legend>
+      <fieldset class="field" data-only="speech" hidden><legend>Speech recognition</legend>
+        <div class="row"><span>Language</span><input type="text" name="lang" value="auto" list="langs" style="width:120px"></div>
+        <datalist id="langs"><option value="auto"><option value="en"><option value="ru"><option value="he"><option value="ru,en"></datalist>
+        <small>auto, a code such as en, ru or he, or a list such as ru,en. Naming the language is faster and more accurate.</small>
+        <div class="row"><span>Model</span>
+          <select name="model"><option value="tiny">tiny (fastest)</option><option value="base">base</option><option value="small" selected>small (recommended)</option><option value="medium">medium</option><option value="large-v3-turbo">large-v3-turbo (best, slow)</option></select></div>
+        <div class="row"><span>Matching</span>
+          <select name="match"><option value="fuzzy">tolerate recognition errors</option><option value="exact">exact words only</option></select></div>
+        <label class="check"><input type="checkbox" name="all_terms"><span><b>Every comma-separated term must be said</b><br><small>within <input type="number" class="inline-num" name="window" value="30" min="1" max="3600"> seconds of each other</small></span></label>
+      </fieldset>
+
+      <fieldset class="field" data-only="speech" hidden><legend>Transcripts</legend>
+        <select name="index">
+          <option value="auto">Transcribe new videos, then search</option>
+          <option value="off">Search only videos already transcribed (instant)</option>
+          <option value="only">Only transcribe, do not search</option>
+        </select>
+        <small>Transcribing is slow but done once per video: later searches over the same videos are instant.</small>
+      </fieldset>
+
+      <fieldset class="field" data-only="picture"><legend>Sampling</legend>
         <div class="row"><span>one frame every</span><input type="number" name="sampling" value="1" min="0.01" step="any" style="width:80px">
           <select name="sampling_mode"><option value="every">seconds</option><option value="rate">per second (rate)</option></select></div>
         <small>Sampling less often is faster but can miss short moments.</small>
@@ -193,8 +227,9 @@
         <div class="adv">
           <label class="field"><span>Clip length around the match</span><div class="row"><input type="number" name="pad" value="3" min="0" max="120" step="any" style="width:80px"><span>seconds before and after</span></div></label>
           <label class="field"><span>Minimum gap between results</span><div class="row"><input type="number" name="min_gap" value="5" min="0" max="3600" step="any" style="width:80px"><span>seconds (same video)</span></div></label>
-          <label class="check"><input type="checkbox" name="no_cache"><span><b>Start without cache</b><br><small>Re-read every video and ignore saved results. Slower.</small></span></label>
-          <label class="check"><input type="checkbox" name="hw"><span><b>Hardware video decoding</b><br><small>Helps with large high-bitrate video; slower on small clips.</small></span></label>
+          <label class="check"><input type="checkbox" name="no_cache"><span><b>Start without cache</b><br><small>Ignore saved results (frames or transcripts) and start from scratch. Slower.</small></span></label>
+          <label class="field" data-only="speech" hidden><span>Names or unusual words</span><input type="text" name="vocab" placeholder="Dima, Nastya"><small>Helps recognition spell them correctly.</small></label>
+          <label class="check" data-only="picture"><input type="checkbox" name="hw"><span><b>Hardware video decoding</b><br><small>Helps with large high-bitrate video; slower on small clips.</small></span></label>
         </div>
       </details>
 
@@ -220,6 +255,19 @@
   </div>
 </div>
 
+<div class="modal" id="delModal" hidden>
+  <div class="dialog" role="dialog" aria-label="Delete run">
+    <header>Delete this run</header>
+    <div class="body">
+      <div id="delTitle" style="font-weight:600;overflow-wrap:anywhere"></div>
+      <div id="delText"></div>
+      <label class="radio"><input type="radio" name="delfiles" value="0" checked><span><b>Remove from the list only</b><br><small>The saved frames and clips stay on disk.</small></span></label>
+      <label class="radio" id="delFilesOpt"><input type="radio" name="delfiles" value="1"><span><b>Also delete its saved frames and clips</b><br><small id="delFilesInfo">Permanently removes the result folder from disk. This cannot be undone.</small></span></label>
+    </div>
+    <footer><span class="info"></span><button type="button" class="btn" id="delCancel">Cancel</button><button type="button" class="btn primary" id="delGo">Delete</button></footer>
+  </div>
+</div>
+
 <div class="modal" id="clearModal" hidden>
   <div class="dialog" role="dialog" aria-label="Clear history">
     <header>Clear history</header>
@@ -234,7 +282,7 @@
 
 <div class="lightbox" id="lightbox" hidden>
   <div class="lb-stage" id="lbStage"></div>
-  <div class="lb-info"><div id="lbTitle"></div><small id="lbSub"></small></div>
+  <div class="lb-info"><div id="lbTitle"></div><small id="lbSub"></small><div class="snip" id="lbSnip"></div></div>
   <div class="lb-bar">
     <button class="btn" id="lbPrev">← Previous</button>
     <button class="btn" id="lbPlay">▶ Play clip</button>
@@ -277,33 +325,66 @@ const runs = new Map();
 let selected = null;
 let renderQueued = false;
 
+let pressed = false, dirty = false;
+// Live updates replace the cards; if that happens between mouse-down and mouse-up the click is lost.
+// So hold rendering while a pointer is down and catch up right after it is released.
+document.addEventListener("pointerdown", () => { pressed = true; }, true);
+for (const ev of ["pointerup", "pointercancel"])
+  document.addEventListener(ev, () => setTimeout(() => { pressed = false; if (dirty) scheduleRender(); }, 0), true);
+
 function scheduleRender() {
   if (renderQueued) return;
   renderQueued = true;
   // setTimeout, not requestAnimationFrame: rAF is paused in background tabs, which would freeze live progress
-  setTimeout(() => { renderQueued = false; renderRuns(); renderDetail(); }, 30);
+  setTimeout(() => {
+    renderQueued = false;
+    if (pressed) { dirty = true; return; }
+    dirty = false; renderRuns(); renderDetail();
+  }, 30);
 }
 
 function sortedRuns() { return [...runs.values()].sort((a, b) => b.created - a.created); }
 
 function progressInfo(r) {
   if (r.status === "queued") return { pct: null, text: "Waiting to start" };
-  if (r.status !== "running") return null;
+  if (r.status !== "running" && r.status !== "paused") return null;
+  let pi;
   if (r.stage === "exporting" && r.export)
-    return { pct: r.export.total ? 100 * r.export.done / r.export.total : 100, text: `Saving frames and clips ${r.export.done}/${r.export.total}` };
-  if (r.stage === "scanning" && r.progress)
-    return { pct: 100 * (r.progress.index - 1) / r.progress.total, text: `Scanning video ${r.progress.index}/${r.progress.total} · ${r.progress.video}` };
-  if (r.stage === "loading model") return { pct: null, text: "Loading the model…" };
-  if (r.stage === "scanning") return { pct: null, text: `Scanning ${r.videos ?? ""} videos…` };
-  return { pct: null, text: "Starting…" };
+    pi = { pct: r.export.total ? 100 * r.export.done / r.export.total : 100, text: `Saving frames and clips ${r.export.done}/${r.export.total}` };
+  else if (r.stage === "scanning" && r.progress)
+    pi = { pct: 100 * (r.progress.index - 1) / r.progress.total, text: `Scanning video ${r.progress.index}/${r.progress.total} · ${r.progress.video}` };
+  else if (r.stage === "transcribing" && r.progress)
+    pi = { pct: 100 * (r.progress.index - 1) / r.progress.total, text: `Transcribing audio ${r.progress.index}/${r.progress.total} · ${r.progress.video}` };
+  else if (r.stage === "transcribing") pi = { pct: null, text: "Transcribing audio…" };
+  else if (r.stage === "searching") pi = { pct: null, text: "Searching the transcripts…" };
+  else if (r.stage === "loading model") pi = { pct: null, text: "Loading the model…" };
+  else if (r.stage === "scanning") pi = { pct: null, text: `Scanning ${r.videos ?? ""} videos…` };
+  else pi = { pct: null, text: "Starting…" };
+  if (r.status === "paused") pi = { pct: pi.pct ?? 0, text: "Paused · " + pi.text, paused: true };
+  return pi;
 }
 
-function elapsed(r) { return ((r.finished || Date.now() / 1000) - r.started); }
+function elapsed(r) {
+  const end = r.finished || r.paused_at || Date.now() / 1000;
+  return end - r.started - (r.paused_total || 0);
+}
 
+const INDEX_LABEL = { off: "only already transcribed", only: "transcribe only" };
+const runTitle = r => r.params.text || "Prepare transcripts (no search)";
 function summaryChips(p) {
   const c = [];
+  if (p.engine === "speech") c.push("by speech");
   if (p.folder) c.push(basename(p.folder));
-  if (p.mode) c.push(p.mode === "threshold" ? `score ≥ ${Number(p.threshold).toFixed(3)} (max ${p.max})` : `best ${p.num}`);
+  if (p.engine === "speech") {
+    if (p.index !== "only") c.push(`best ${p.num}`);
+    if (p.lang) c.push(`language ${p.lang}`);
+    if (p.model) c.push(`model ${p.model}`);
+    if (p.match === "exact") c.push("exact words");
+    if (p.all_terms) c.push(`all terms within ${p.window} s`);
+    if (p.vocab) c.push(`names: ${p.vocab}`);
+    if (INDEX_LABEL[p.index]) c.push(INDEX_LABEL[p.index]);
+  }
+  if (p.mode && p.engine !== "speech") c.push(p.mode === "threshold" ? `score ≥ ${Number(p.threshold).toFixed(3)} (max ${p.max})` : `best ${p.num}`);
   if (p.date_from || p.date_to) c.push(`${p.date_from || "…"} → ${p.date_to || "…"}`);
   if (p.time_from) c.push(`${p.time_from}–${p.time_to}`);
   if (p.sampling != null) c.push(p.sampling_mode === "rate" ? `${p.sampling} frame/s` : `every ${p.sampling} s`);
@@ -314,9 +395,19 @@ function summaryChips(p) {
   return c;
 }
 const chipsFor = r => r.imported
-  ? [...(r.params.folder ? [basename(r.params.folder)] : []), "imported from an earlier run"]
+  ? [...(r.params.engine === "speech" ? ["by speech"] : []), ...(r.params.folder ? [basename(r.params.folder)] : []), "imported from an earlier run"]
   : summaryChips(r.params);
-const isActive = r => r.status === "running" || r.status === "queued";
+const isActive = r => r.status === "running" || r.status === "queued" || r.status === "paused";
+const runAction = (id, action) => api(`/api/runs/${id}/${action}`, { method: "POST" }).catch(e => alert(e.message));
+function actionButtons(r, extra = "") {
+  const mk = (label, cls, fn) => h("button", { class: `btn small ${cls}`.trim(), type: "button", onclick: e => { e.stopPropagation(); fn(); } }, label);
+  return [
+    r.status === "running" ? mk("Pause", "", () => runAction(r.id, "pause")) : null,
+    r.status === "paused" ? mk("Resume", "primary", () => runAction(r.id, "resume")) : null,
+    isActive(r) ? mk("Cancel", "danger", () => runAction(r.id, "cancel")) : null,
+    mk("Delete…", extra, () => openDelete(r)),
+  ].filter(Boolean);
+}
 const fmtWhen = t => new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
 // ------------------------------------------------------------------ runs list
@@ -327,11 +418,16 @@ function runCard(r) {
   else if (isActive(r)) meta = `${pi.text} · ${fmtDur(elapsed(r))}`;
   else meta = `${r.error || r.status} · ${fmtWhen(r.created)}`;
   const chips = chipsFor(r);
-  return h("button", { class: "run" + (r.id === selected ? " sel" : ""), onclick: () => select(r.id), type: "button" },
-    h("div", { class: "top" }, h("div", { class: "name", text: r.params.text }), h("span", { class: "badge " + r.status, text: r.status })),
+  return h("div", {
+    class: "run" + (r.id === selected ? " sel" : ""), role: "button", tabindex: "0",
+    onclick: () => select(r.id),
+    onkeydown: e => { if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); select(r.id); } },
+  },
+    h("div", { class: "top" }, h("div", { class: "name", text: runTitle(r) }), h("span", { class: "badge " + r.status, text: r.status })),
     h("div", { class: "pchips" }, chips.map((t, i) => h("span", { class: "pchip", text: t, title: i === 0 && r.params.folder ? r.params.folder : null }))),
     pi ? h("div", { class: "bar" + (pi.pct == null ? " indet" : "") }, h("div", { style: pi.pct == null ? "" : `width:${pi.pct}%` })) : null,
-    h("div", { class: "meta", text: meta }));
+    h("div", { class: "meta", text: meta }),
+    h("div", { class: "cardactions" }, actionButtons(r)));
 }
 
 function renderRuns() {
@@ -379,7 +475,7 @@ function renderDetail() {
     return;
   }
   if (!D || D.id !== r.id) buildDetail(r);
-  D.title.textContent = r.params.text;
+  D.title.textContent = runTitle(r);
   D.badge.className = "badge " + r.status; D.badge.textContent = r.status;
   D.chips.replaceChildren(...chipsFor(r).map(t => h("span", { class: "chip", text: t })));
 
@@ -390,19 +486,25 @@ function renderDetail() {
   let text = pi ? `${pi.text} · ${fmtDur(elapsed(r))}` : "";
   D.text.className = "text";
   if (r.status === "done" && r.imported) text = `${r.results.length} results · saved ${fmtWhen(r.created)}`;
+  else if (r.status === "done" && r.params.engine === "speech") {
+    const sm = r.summary;
+    text = `Finished in ${fmtDur(elapsed(r))}` + (r.videos ? ` · ${r.videos} videos` : "") +
+      (sm ? ` · ${sm.transcribed} newly transcribed, ${sm.silent} silent, ${sm.reused} already done` + (sm.failed ? `, ${sm.failed} failed` : "") : "") +
+      (r.params.index === "only" ? "" : ` · ${r.saved ?? 0} results`);
+    if (sm && sm.searched < sm.videos) text += ` · searched ${sm.searched} of ${sm.videos} (the rest are not transcribed yet)`;
+  }
   else if (r.status === "done") text = `Finished in ${fmtDur(elapsed(r))}` + (r.videos ? ` · ${r.videos} videos scanned` : "") +
     (r.cache ? ` · ${r.cache.reused} from cache` : "") + (r.saved != null ? ` · ${r.saved} results` : "");
   else if (["failed", "interrupted"].includes(r.status)) { text = r.error || r.status; D.text.className = "text err"; }
   else if (r.status === "cancelled") text = `Cancelled after ${fmtDur(elapsed(r))}`;
   D.text.textContent = text;
 
-  const running = ["running", "queued"].includes(r.status);
+  const running = isActive(r);
   D.actions.replaceChildren(...[
-    running ? h("button", { class: "btn danger small", type: "button", onclick: () => api(`/api/runs/${r.id}/cancel`, { method: "POST" }).catch(alert) }, "Cancel") : null,
+    ...actionButtons(r).slice(0, -1),
     h("button", { class: "btn small", type: "button", onclick: () => loadParams(r.params) }, "Run again with these settings"),
     r.results.length ? h("button", { class: "btn small", type: "button", onclick: () => api(`/api/runs/${r.id}/reveal`, { method: "POST" }).catch(alert) }, "Show in Finder") : null,
-    h("button", { class: "btn small", type: "button", onclick: () => removeRun(r, false) }, "Remove from list"),
-    r.results.length ? h("button", { class: "btn small danger", type: "button", onclick: () => removeRun(r, true) }, "Delete files") : null,
+    actionButtons(r).slice(-1)[0],
   ].filter(Boolean));
 
   const key = r.id + ":" + r.results.length;
@@ -411,20 +513,52 @@ function renderDetail() {
     D.grid.replaceChildren(...r.results.map((x, i) => h("button", { class: "tile", type: "button", onclick: () => openLightbox(r.id, i) },
       h("img", { src: `/files/${r.id}/${encodeURIComponent(x.jpg)}`, loading: "lazy", alt: x.when }),
       h("span", { class: "rank", text: "#" + x.rank }), h("span", { class: "play", text: "▶ clip" }),
-      h("div", { class: "cap" }, h("span", { text: x.when }), h("b", { text: x.score.toFixed(3) })))));
+      h("div", { class: "cap" }, h("span", { text: x.when }), h("b", { text: x.score.toFixed(3) })),
+      x.snippet ? snippetEl(x, "snip") : null)));
   }
   D.none.hidden = r.results.length > 0 || running;
-  D.none.textContent = r.status === "done" ? "No moments matched. Try a lower score, a different description or more videos." : "No results saved for this run.";
+  D.none.textContent = r.params.index === "only" && r.status === "done" ? "Transcripts are ready. Start a search with “Search only videos already transcribed” to find words instantly."
+    : r.status === "done" && r.params.engine === "speech" ? "Nobody said those words in the searched videos. Check the spelling, set the language, use fuzzy matching, or search more videos."
+    : r.status === "done" ? "No moments matched. Try a lower score, a different description or more videos." : "No results saved for this run.";
   D.log.textContent = r.log.join("\n") || "(empty)";
   D.logBox.hidden = !r.log.length;
 }
 
-function removeRun(r, files) {
-  const msg = files ? `Permanently delete this run's ${r.results.length} saved frames and clips from disk? This cannot be undone.`
-                    : "Remove this run from the list? Its saved frames and clips stay on disk.";
-  if (!confirm(msg)) return;
-  api(`/api/runs/${r.id}?files=${files ? 1 : 0}`, { method: "DELETE" }).catch(alert);
+// the sentence that was said, with the matched words highlighted
+function snippetEl(x, cls) {
+  const el = h("div", { class: cls }), t = x.snippet || "";
+  let at = 0;
+  for (const [a, b] of [...(x.marks || [])].sort((m, n) => m[0] - n[0])) {
+    if (a < at) continue;
+    if (a > at) el.append(t.slice(at, a));
+    el.append(h("mark", { text: t.slice(a, b) }));
+    at = b;
+  }
+  el.append(t.slice(at));
+  return el;
 }
+
+let delTarget = null;
+function openDelete(r) {
+  delTarget = r.id;
+  $("#delTitle").textContent = runTitle(r);
+  $("#delText").textContent = isActive(r)
+    ? "This search is still in progress. It will be stopped and removed from the history."
+    : "This run will be removed from the history.";
+  const n = r.results.length;
+  $("#delFilesOpt").hidden = !n;
+  $("#delFilesInfo").textContent = `Permanently removes ${n} saved frame${n === 1 ? "" : "s"} and clip${n === 1 ? "" : "s"} from disk. This cannot be undone.`;
+  document.querySelector('input[name=delfiles][value="0"]').checked = true;
+  $("#delModal").hidden = false;
+}
+$("#delCancel").onclick = () => { $("#delModal").hidden = true; };
+$("#delModal").addEventListener("click", e => { if (e.target.id === "delModal") e.target.hidden = true; });
+$("#delGo").onclick = async () => {
+  const files = document.querySelector("input[name=delfiles]:checked").value === "1";
+  try { await api(`/api/runs/${delTarget}?files=${files ? 1 : 0}`, { method: "DELETE" }); }
+  catch (ex) { alert(ex.message); }
+  $("#delModal").hidden = true;
+};
 
 // ------------------------------------------------------------------ lightbox
 let lb = { id: null, i: 0, playing: false };
@@ -442,6 +576,7 @@ function drawLightbox() {
     : h("img", { src: base + encodeURIComponent(x.jpg), alt: x.when }));
   $("#lbTitle").textContent = `#${x.rank} · ${x.when} · score ${x.score.toFixed(3)}`;
   $("#lbSub").textContent = x.offset == null ? x.video : `${x.video} @ ${x.offset}s`;
+  $("#lbSnip").replaceChildren(...(x.snippet ? [snippetEl(x, "")] : []));
   $("#lbPlay").textContent = lb.playing ? "Show frame" : "▶ Play clip";
   $("#lbDl").href = base + encodeURIComponent(x.mp4);
   $("#lbDl").setAttribute("download", x.mp4);
@@ -461,32 +596,45 @@ document.addEventListener("keydown", e => {
 
 // ------------------------------------------------------------------ form
 const form = $("#form");
-const FIELDS = ["text", "folder", "mode", "num", "threshold", "max", "date_from", "date_to", "time_from", "time_to",
+const FIELDS = ["engine", "lang", "model", "match", "all_terms", "window", "index", "vocab",
+                "text", "folder", "mode", "num", "threshold", "max", "date_from", "date_to", "time_from", "time_to",
                 "sampling", "sampling_mode", "pad", "min_gap", "no_cache", "hw"];
 
 function readForm() {
   const p = {};
   for (const n of FIELDS) {
     const els = form.elements[n];
-    if (n === "mode") p.mode = form.elements.mode.value;
+    if (n === "mode" || n === "engine") p[n] = form.elements[n].value;
     else if (els.type === "checkbox") p[n] = els.checked;
     else p[n] = els.value;
   }
   return p;
 }
 function loadParams(p) {
+  p = { engine: "picture", ...p };   // runs made before speech search were picture runs
   for (const n of FIELDS) {
     if (p[n] === undefined) continue;
     const els = form.elements[n];
-    if (n === "mode") form.elements.mode.value = p.mode;
+    if (n === "mode" || n === "engine") form.elements[n].value = p[n];
     else if (els.type === "checkbox") els.checked = !!p[n];
     else els.value = p[n];
   }
   syncMode();
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
+const TEXT_UI = {
+  picture: ["What are you looking for?", "a person standing in the kitchen", "A short, photo-style description in English works best."],
+  speech: ["Words or phrases that were said", "good morning, milk", "Separate words or phrases with commas. Type them in the language that is spoken."],
+};
 function syncMode() {
-  const th = form.elements.mode.value === "threshold";
+  const eng = form.elements.engine.value;
+  document.querySelectorAll("[data-only]").forEach(e => { e.hidden = e.dataset.only !== eng; });
+  const [label, ph, hint] = TEXT_UI[eng];
+  $("#textLabel").textContent = label; $("#textHint").textContent = hint; form.elements.text.placeholder = ph;
+  const indexOnly = eng === "speech" && form.elements.index.value === "only";
+  form.elements.text.required = !indexOnly;
+  $("#submit").textContent = indexOnly ? "Start transcribing" : "Start search";
+  const th = eng === "picture" && form.elements.mode.value === "threshold";
   $("#box-num").hidden = th; $("#box-th").hidden = !th;
   $("#th-out").textContent = Number(form.elements.threshold.value).toFixed(3);
 }
@@ -569,7 +717,7 @@ function loadParamsQuiet(p) {
   for (const n of FIELDS) {
     if (p[n] === undefined) continue;
     const els = form.elements[n];
-    if (n === "mode") form.elements.mode.value = p.mode;
+    if (n === "mode" || n === "engine") form.elements[n].value = p[n];
     else if (els.type === "checkbox") els.checked = !!p[n];
     else els.value = p[n];
   }

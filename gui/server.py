@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 SCRIPT = ROOT / "findmoment.py"
+SPEECH_SCRIPT = ROOT / "findspeech.py"
 PY = ROOT / ".venv" / "bin" / "python"
 if not PY.exists():
     PY = Path(sys.executable)
@@ -67,7 +68,7 @@ def load():
     if isinstance(data, dict):
         DISMISSED.update(data.get("dismissed", []))
     for r in runs:
-        if r.get("status") in ("running", "queued"):
+        if r.get("status") in ("running", "queued", "paused"):
             r["status"], r["error"], r["finished"] = "interrupted", "The server was restarted during this run", time.time()
         RUNS[r["id"]] = r
 
@@ -106,17 +107,22 @@ def import_existing():
                             "offset": offset, "jpg": f.name, "mp4": f.stem + ".mp4"})
         if not results:
             continue
-        text, folder = m[3].replace("-", " "), ""  # folder names only keep a shortened prompt
+        text, folder, engine = m[3].replace("-", " "), "", "picture"  # folder names only keep a shortened prompt
         try:  # newer runs record the full prompt next to their results
             meta = json.loads((d / "run.json").read_text())
             text, folder = str(meta.get("prompt") or text), str(meta.get("folder") or "")
-        except (OSError, ValueError):
+            engine = "speech" if meta.get("engine") == "speech" else "picture"
+            if engine == "speech":  # keep what was said around each hit
+                extra = {r["jpg"]: r for r in json.loads((d / "results.json").read_text())}
+                for r in results:
+                    r.update({k: extra[r["jpg"]][k] for k in ("snippet", "marks") if k in extra.get(r["jpg"], {})})
+        except (OSError, ValueError, KeyError):
             pass
         created = datetime.strptime(m[1] + m[2], "%Y%m%d%H%M%S").timestamp()
         rid = m[4] or secrets.token_hex(4)
         while rid in RUNS:
             rid = secrets.token_hex(4)
-        RUNS[rid] = {"id": rid, "params": {"text": text, "folder": folder}, "imported": True, "status": "done",
+        RUNS[rid] = {"id": rid, "params": {"text": text, "folder": folder, "engine": engine}, "imported": True, "status": "done",
                      "stage": None, "progress": None, "export": None, "results": results, "run_dir": key,
                      "created": created, "started": created, "finished": created, "error": None, "log": [],
                      "cache": None, "videos": None, "saved": len(results)}
@@ -159,17 +165,44 @@ def _date(p, key):
 
 def build_args(p):
     """Validate GUI parameters; return (findmoment options, normalized params)."""
+    engine = "speech" if p.get("engine") == "speech" else "picture"
+    index = p.get("index") if p.get("index") in ("auto", "only", "off") else "auto"
     text = str(p.get("text") or "").strip()
-    if not text:
-        raise ValueError("Enter a text prompt")
+    if not text and not (engine == "speech" and index == "only"):
+        raise ValueError("Enter the words to search for" if engine == "speech" else "Enter a text prompt")
     if len(text) > 500:
         raise ValueError("The prompt is too long")
     folder = Path(str(p.get("folder") or "").strip()).expanduser()
     if not folder.is_dir():
         raise ValueError(f"Folder not found: {folder}")
-    opts, norm = [], {"text": text, "folder": str(folder)}
+    opts, norm = [], {"text": text, "folder": str(folder), "engine": engine}
 
-    if p.get("mode") == "threshold":
+    if engine == "speech":
+        norm["index"] = index
+        opts += ["--index", index]
+        lang = re.sub(r"\s+", "", str(p.get("lang") or "auto").lower()) or "auto"
+        if not re.fullmatch(r"auto|[a-z]{2,3}(,[a-z]{2,3})*", lang):
+            raise ValueError("Language must be 'auto', a code such as en, or a list such as ru,en")
+        model = str(p.get("model") or "small")
+        if not re.fullmatch(r"[\w.\-]{2,40}", model):
+            raise ValueError("Invalid model name")
+        opts += ["--lang", lang, "--model", model]
+        norm.update(lang=lang, model=model)
+        vocab = str(p.get("vocab") or "").strip()[:300]
+        if vocab:
+            opts += ["--vocab", vocab]
+            norm["vocab"] = vocab
+        if p.get("match") == "exact":
+            opts += ["--match", "exact"]
+            norm["match"] = "exact"
+        if p.get("all_terms"):
+            win = _num(p, "window", 30, 1, 3600, float, "Window")
+            opts += ["--all", "--window", str(win)]
+            norm.update(all_terms=True, window=win)
+
+    if engine == "speech" and index == "only":
+        pass  # nothing to rank
+    elif p.get("mode") == "threshold" and engine == "picture":
         th = _num(p, "threshold", 0.26, 0.0, 1.0, label="Score")
         mx = _num(p, "max", 50, 1, 1000, int, "Max results")
         opts += ["--threshold", str(th), "--max", str(mx)]
@@ -198,16 +231,17 @@ def build_args(p):
         opts += ["-t", f"{t_from}-{t_to}"]
         norm.update(time_from=t_from, time_to=t_to)
 
-    mode = "rate" if p.get("sampling_mode") == "rate" else "every"
-    value = _num(p, "sampling", 1, 0.01, 3600, float, "Sampling")
-    opts += ["-r" if mode == "rate" else "--every", str(value)]
-    norm.update(sampling=value, sampling_mode=mode)
+    if engine == "picture":
+        mode = "rate" if p.get("sampling_mode") == "rate" else "every"
+        value = _num(p, "sampling", 1, 0.01, 3600, float, "Sampling")
+        opts += ["-r" if mode == "rate" else "--every", str(value)]
+        norm.update(sampling=value, sampling_mode=mode)
 
     pad = _num(p, "pad", 3, 0, 120, float, "Clip padding")
     gap = _num(p, "min_gap", 5, 0, 3600, float, "Minimum gap")
     opts += ["--pad", str(pad), "--min-gap", str(gap)]
     norm.update(pad=pad, min_gap=gap)
-    for flag, key in (("--no-cache", "no_cache"), ("--hw", "hw")):
+    for flag, key in (("--no-cache", "no_cache"), ("--hw", "hw")) if engine == "picture" else (("--no-cache", "no_cache"),):
         norm[key] = bool(p.get(key))
         if norm[key]:
             opts.append(flag)
@@ -219,9 +253,10 @@ def build_args(p):
 def start_run(params):
     opts, norm = build_args(params)
     rid = secrets.token_hex(4)
-    slug = re.sub(r"[^\w]+", "-", norm["text"].lower()).strip("-")[:40] or "query"
+    slug = re.sub(r"[^\w]+", "-", (norm["text"] or "index").lower()).strip("-")[:40] or "query"
     run_dir = OUT_ROOT / f"{datetime.now():%Y%m%d-%H%M%S}_{slug}_{rid}"
-    argv = [str(PY), "-W", "ignore", str(SCRIPT), *opts, "--events", "--run-dir", str(run_dir),
+    script = SPEECH_SCRIPT if norm["engine"] == "speech" else SCRIPT
+    argv = [str(PY), "-W", "ignore", str(script), *opts, "--events", "--run-dir", str(run_dir),
             "--", norm["text"], norm["folder"]]
     env = dict(os.environ, PYTHONUNBUFFERED="1", TOKENIZERS_PARALLELISM="false")
     proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -229,7 +264,7 @@ def start_run(params):
     run = {"id": rid, "params": norm, "status": "running", "stage": "starting", "progress": None,
            "export": None, "results": [], "run_dir": str(run_dir), "created": time.time(),
            "started": time.time(), "finished": None, "error": None, "log": [], "cache": None,
-           "videos": None, "saved": None}
+           "videos": None, "saved": None, "paused_at": None, "paused_total": 0}
     with LOCK:
         RUNS[rid] = run
         PROCS[rid] = proc
@@ -265,6 +300,8 @@ def _read_stdout(run, proc, state):
                 continue
             elif kind == "cache":
                 run["cache"] = ev
+            elif kind == "summary":
+                run["summary"] = ev
             elif kind == "export":
                 run["export"] = ev
                 publish("run", run, force=False, key=run["id"])
@@ -296,6 +333,7 @@ def _watch(run, proc):
         t.join(timeout=5)
     with LOCK:
         run["finished"] = time.time()
+        run["paused_at"] = None
         run["stage"] = None
         if run["id"] in CANCELLED:
             run["status"] = "cancelled"
@@ -320,9 +358,32 @@ def cancel_run(rid):
     return True
 
 
+def pause_run(rid, resume=False):
+    """Freeze (SIGSTOP) or continue (SIGCONT) a search and its ffmpeg children."""
+    with LOCK:
+        run, proc = RUNS.get(rid), PROCS.get(rid)
+        if not run or not proc or proc.poll() is not None or run["status"] != ("paused" if resume else "running"):
+            return False
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGCONT if resume else signal.SIGSTOP)
+        except (ProcessLookupError, PermissionError):
+            return False
+        now = time.time()
+        if resume:
+            run["paused_total"] = run.get("paused_total", 0) + now - (run.get("paused_at") or now)
+            run["paused_at"], run["status"] = None, "running"
+        else:
+            run["paused_at"], run["status"] = now, "paused"
+    publish("run", run)
+    save()
+    return True
+
+
 def _kill_group(proc):
     try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)  # also stops its ffmpeg children
+        pg = os.getpgid(proc.pid)
+        os.killpg(pg, signal.SIGTERM)  # also stops its ffmpeg children
+        os.killpg(pg, signal.SIGCONT)  # a paused (stopped) process only receives SIGTERM once continued
     except (ProcessLookupError, PermissionError):
         return
 
@@ -356,7 +417,7 @@ def delete_run(rid, files, persist=True):
 def clear_history(files):
     """Remove every finished run (running ones are kept). Optionally delete their files too."""
     with LOCK:
-        ids = [rid for rid, r in RUNS.items() if r["status"] not in ("running", "queued")]
+        ids = [rid for rid, r in RUNS.items() if r["status"] not in ("running", "queued", "paused")]
     for rid in ids:
         delete_run(rid, files, persist=False)
     with LOCK:
@@ -467,6 +528,8 @@ class Handler(BaseHTTPRequestHandler):
             elif parts == ["api", "history", "clear"]:
                 files = parse_qs(urlparse(self.path).query).get("files", ["0"])[0] == "1"
                 self._json({"ok": True, "removed": clear_history(files)})
+            elif len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] in ("pause", "resume"):
+                self._json({"ok": pause_run(parts[2], resume=parts[3] == "resume")})
             elif len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "cancel":
                 self._json({"ok": cancel_run(parts[2])})
             elif len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "reveal":
@@ -593,6 +656,8 @@ def main():
     print(f"FindMoment GUI running at {url}  (Ctrl+C to stop)", flush=True)
     if args.open:
         threading.Timer(0.5, webbrowser.open, args=(url,)).start()
+    # Treat SIGTERM (kill, launchd, a closing terminal) like Ctrl+C so searches are never orphaned.
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
