@@ -4,6 +4,7 @@ Video discovery and date/time filters, recording-time detection, frame and clip 
 and the JSON progress events the GUI reads. Nothing here needs torch or any model.
 """
 import argparse
+import bisect
 import json
 import re
 import shutil
@@ -90,12 +91,23 @@ def in_range(ts, rng):
     return start <= t <= end if start <= end else t >= start or t <= end
 
 
-def dedupe(hits, min_gap):
-    """hits: list of (score, video, t). Keep best per neighbourhood within a video."""
-    kept = []
+def dedupe(hits, min_gap, limit=None):
+    """hits: list of (score, video, t, ...). Keep the best hit per neighbourhood within a video, best first.
+
+    A hit is dropped when a better one was kept in the same video less than `min_gap` seconds away. Only the two
+    nearest kept times in that video can be that close, so each hit costs a binary search (O(n log n) overall;
+    the earlier all-pairs check took hours on a few hundred thousand frames). `limit` stops once that many are kept.
+    """
+    kept, times = [], {}                        # times[video] = sorted times of the hits kept in it
     for h in sorted(hits, key=lambda x: -x[0]):
-        if all(h[1] != k[1] or abs(h[2] - k[2]) >= min_gap for k in kept):
-            kept.append(h)
+        ts = times.setdefault(h[1], [])
+        i = bisect.bisect_left(ts, h[2])
+        if (i > 0 and h[2] - ts[i - 1] < min_gap) or (i < len(ts) and ts[i] - h[2] < min_gap):
+            continue
+        ts.insert(i, h[2])
+        kept.append(h)
+        if limit is not None and len(kept) >= limit:
+            break
     return kept
 
 

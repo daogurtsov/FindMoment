@@ -239,14 +239,14 @@ def main():
             print(f"cache: {reused} video(s) reused, {computed} computed", file=sys.stderr)
             emit("cache", reused=reused, computed=computed)
 
-    hits = dedupe(hits, args.min_gap)
-    hits.sort(key=lambda h: -h[0])
+    # best first; dedupe stops as soon as enough distinct moments are kept (a hit can only be suppressed by a better one)
     if args.num is not None:
-        hits = hits[:args.num]
+        hits = dedupe(hits, args.min_gap, limit=args.num)
     elif args.threshold is not None:
-        hits = [h for h in hits if h[0] >= args.threshold][:args.max]
+        hits = dedupe([h for h in hits if h[0] >= args.threshold], args.min_gap, limit=args.max)
     else:
-        hits = hits[:20]
+        hits = dedupe(hits, args.min_gap, limit=20)
+    hits.sort(key=lambda h: -h[0])
 
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "run.json").write_text(json.dumps({"prompt": args.text, "folder": str(args.folder.resolve())}))

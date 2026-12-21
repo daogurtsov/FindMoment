@@ -532,9 +532,8 @@ def main():
     for e in events:
         e.setdefault("label", ", ".join(l for l, _ in terms) if args.all else None)
     events = [e for e in events if e["score"] >= args.min_score]
-    ranked = dedupe([(e["score"], by_key[e["key"]][0], e["anchor"], e) for e in events], args.min_gap)
+    ranked = dedupe([(e["score"], by_key[e["key"]][0], e["anchor"], e) for e in events], args.min_gap, limit=args.num)
     ranked.sort(key=lambda h: -h[0])
-    ranked = ranked[:args.num]
 
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "run.json").write_text(json.dumps(
