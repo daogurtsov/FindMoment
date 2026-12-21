@@ -143,6 +143,12 @@
   .snip { padding: 0 10px 9px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; font-style: italic; }
   mark { background: rgba(255, 200, 40, .45); color: inherit; border-radius: 3px; padding: 0 2px; font-style: normal; font-weight: 600; }
   .lb-info .snip { color: #e8ebef; font-size: 15px; padding: 6px 0 0; }
+  .sortbar { display: flex; align-items: center; gap: 8px; justify-content: flex-end; color: var(--muted); font-size: 13px; }
+  .sortbar select { width: auto; padding: 4px 8px; }
+  .sortbar > .vinfo { margin-right: auto; }
+  .tile.viewed { border-color: var(--done); box-shadow: 0 0 0 2px var(--done); }
+  .tile .seen { position: absolute; top: 32px; left: 6px; background: var(--done); color: #fff; font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 99px; }
+  .tile:not(.viewed) .seen { display: none; }
   input.inline-num { width: 70px; display: inline-block; padding: 2px 6px; }
 </style>
 </head>
@@ -346,6 +352,38 @@ function scheduleRender() {
   }, 30);
 }
 
+// ---- results the user has already opened (kept in this browser), shown with a green frame
+const viewed = new Set();
+try { for (const k of JSON.parse(localStorage.getItem("fm.viewed") || "[]")) viewed.add(k); } catch {}
+const viewedKey = (id, x) => `${id}/${x.jpg}`;
+function saveViewed() { try { localStorage.setItem("fm.viewed", JSON.stringify([...viewed])); } catch {} }
+function markViewed(id, x) {
+  const k = viewedKey(id, x);
+  if (viewed.has(k)) return;
+  viewed.add(k); saveViewed(); scheduleRender();
+}
+function forgetViewed(id) {
+  for (const k of [...viewed]) if (k.startsWith(id + "/")) viewed.delete(k);
+  saveViewed();
+}
+
+// ---- order of the results of a run: best match (as found), or by the recording date and time
+let sortMode = "score";
+try { sortMode = localStorage.getItem("fm.sort") || "score"; } catch {}
+const whenKey = x => /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(x.when || "") ? x.when : null;   // old imports may have no date
+function sortedResults(r) {
+  const a = [...r.results];
+  if (sortMode === "score") return a.sort((p, q) => p.rank - q.rank);
+  const newest = sortMode === "newest";
+  return a.sort((p, q) => {
+    const x = whenKey(p), y = whenKey(q);
+    if (x === y) return p.rank - q.rank;
+    if (x === null) return 1;            // undated results go last in either direction
+    if (y === null) return -1;
+    return (x < y) === newest ? 1 : -1;
+  });
+}
+
 function sortedRuns() { return [...runs.values()].sort((a, b) => b.created - a.created); }
 
 function progressInfo(r) {
@@ -468,14 +506,21 @@ function buildDetail(r) {
     fill: h("div"), bar: h("div", { class: "bar" }), text: h("div", { class: "text" }),
     actions: h("div", { class: "actions" }), grid: h("div", { class: "grid" }), none: h("div", { class: "empty" }),
     log: h("pre", { class: "log" }), logBox: h("details"),
+    sortSel: h("select", { "aria-label": "Sort results", onchange: e => {
+      sortMode = e.target.value; try { localStorage.setItem("fm.sort", sortMode); } catch {}
+      gridKey = ""; scheduleRender();
+    } }, h("option", { value: "score", text: "Best match" }), h("option", { value: "newest", text: "Newest first" }), h("option", { value: "oldest", text: "Oldest first" })),
   };
+  D.viewedInfo = h("span", { class: "vinfo" });
+  D.resetViewed = h("button", { class: "btn small", type: "button", onclick: () => { forgetViewed(D.id); scheduleRender(); } }, "Reset viewed");
+  D.sortBar = h("div", { class: "sortbar" }, D.viewedInfo, D.resetViewed, "Sort by", D.sortSel);
   D.bar.append(D.fill);
   D.logBox.append(h("summary", { text: "Log" }), D.log);
   const root = h("div", { class: "detail" },
     h("div", { class: "card dhead" },
       h("div", { class: "dtitle" }, D.title, D.badge), D.chips,
       h("div", { class: "status" }, D.bar, D.text), D.actions),
-    D.none, D.grid, D.logBox);
+    D.none, D.sortBar, D.grid, D.logBox);
   $("#detail").replaceChildren(root);
   gridKey = "";
 }
@@ -520,15 +565,25 @@ function renderDetail() {
     actionButtons(r).slice(-1)[0],
   ].filter(Boolean));
 
-  const key = r.id + ":" + r.results.length;
+  D.sortBar.hidden = r.results.length < 2;
+  D.sortSel.value = sortMode;
+  const key = r.id + ":" + r.results.length + ":" + sortMode;
   if (key !== gridKey) {
     gridKey = key;
-    D.grid.replaceChildren(...r.results.map((x, i) => h("button", { class: "tile", type: "button", onclick: () => openLightbox(r.id, i) },
+    D.grid.replaceChildren(...sortedResults(r).map((x, i) => h("button", { class: "tile", type: "button", "data-key": viewedKey(r.id, x), onclick: () => openLightbox(r.id, i) },
       h("img", { src: `/files/${r.id}/${encodeURIComponent(x.jpg)}`, loading: "lazy", alt: x.when }),
-      h("span", { class: "rank", text: "#" + x.rank }), h("span", { class: "play", text: "▶ clip" }),
+      h("span", { class: "rank", text: "#" + x.rank }), h("span", { class: "seen", text: "✓ viewed" }), h("span", { class: "play", text: "▶ clip" }),
       h("div", { class: "cap" }, h("span", { text: x.when }), h("b", { text: x.score.toFixed(3) })),
       x.snippet ? snippetEl(x, "snip") : null)));
   }
+  let seen = 0;
+  for (const t of D.grid.children) {
+    const v = viewed.has(t.dataset.key);
+    t.classList.toggle("viewed", v);
+    if (v) seen++;
+  }
+  D.viewedInfo.textContent = `${seen} of ${r.results.length} viewed`;
+  D.resetViewed.hidden = !seen;
   D.none.hidden = r.results.length > 0 || running;
   D.none.textContent = r.params.index === "only" && r.status === "done" ? "Transcripts are ready. Start a search with “Search only videos already transcribed” to find words instantly."
     : r.status === "done" && r.params.engine === "speech" ? "Nobody said those words in the searched videos. Check the spelling, set the language, use fuzzy matching, or search more videos."
@@ -579,11 +634,13 @@ function openLightbox(id, i) { lb = { id, i, playing: false }; $("#lightbox").hi
 function closeLightbox() { $("#lightbox").hidden = true; $("#lbStage").replaceChildren(); }
 function lbStep(d) {
   const r = runs.get(lb.id); if (!r) return;
-  lb.i = (lb.i + d + r.results.length) % r.results.length; lb.playing = false; drawLightbox();
+  const n = r.results.length;
+  lb.i = (lb.i + d + n) % n; lb.playing = false; drawLightbox();
 }
 function drawLightbox() {
   const r = runs.get(lb.id); if (!r || !r.results[lb.i]) return closeLightbox();
-  const x = r.results[lb.i], base = `/files/${r.id}/`;
+  const x = sortedResults(r)[lb.i], base = `/files/${r.id}/`;
+  markViewed(r.id, x);
   $("#lbStage").replaceChildren(lb.playing
     ? h("video", { src: base + encodeURIComponent(x.mp4), controls: true, autoplay: true, loop: true })
     : h("img", { src: base + encodeURIComponent(x.jpg), alt: x.when }));
@@ -708,7 +765,7 @@ function connect() {
   es.onerror = () => { const c = $("#conn"); c.textContent = "reconnecting…"; c.className = "conn bad"; };
   es.addEventListener("run", e => { const r = JSON.parse(e.data); runs.set(r.id, r); scheduleRender(); });
   es.addEventListener("deleted", e => {
-    const { id } = JSON.parse(e.data); runs.delete(id);
+    const { id } = JSON.parse(e.data); runs.delete(id); forgetViewed(id);
     if (selected === id) selected = sortedRuns()[0]?.id ?? null;
     scheduleRender();
   });
