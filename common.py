@@ -6,6 +6,7 @@ and the JSON progress events the GUI reads. Nothing here needs torch or any mode
 import argparse
 import bisect
 import json
+import threading
 import re
 import shutil
 import subprocess
@@ -18,9 +19,14 @@ DEFAULT_CACHE = Path.home() / ".cache" / "findmoment"
 EVENTS = False  # set True by --events: print machine-readable JSON lines on stdout (used by the GUI)
 
 
+_EMIT_LOCK = threading.Lock()
+
+
 def emit(event, **data):
     if EVENTS:
-        print(json.dumps({"event": event, **data}), flush=True)
+        line = json.dumps({"event": event, **data})
+        with _EMIT_LOCK:                      # several threads report (scan, live export): keep lines whole
+            print(line, flush=True)
 
 
 def ffmpeg_exe():

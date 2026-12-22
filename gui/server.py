@@ -178,7 +178,7 @@ def _speech_opts(p, norm, say):
         index = "auto"                                 # "only transcribe" makes no sense next to a picture search
     norm["index"] = index
     opts += [pre + "index", index]
-    lang = re.sub(r"\s+", "", str(p.get("lang") or "auto").lower()) or "auto"
+    lang = re.sub(r"\s+", "", str((p.get("say_lang") if say else p.get("lang")) or "auto").lower()) or "auto"
     if not re.fullmatch(r"auto|[a-z]{2,3}(,[a-z]{2,3})*", lang):
         raise ValueError("Language must be 'auto', a code such as en, or a list such as ru,en")
     model = str(p.get("model") or "small")
@@ -204,7 +204,7 @@ def _speech_opts(p, norm, say):
         win = _num(p, "say_window", 5, 0.5, 600, float, "Speech window")
         cand = _num(p, "candidates", 200, 1, 5000, int, "Candidate frames")
         opts += ["--say-window", str(win), "--candidates", str(cand)]
-        norm.update(say_window=win, candidates=cand)
+        norm.update(say_window=win, candidates=cand, say_lang=lang)
         if p.get("all_terms"):
             opts.append("--say-all")
             norm["all_terms"] = True
@@ -343,13 +343,30 @@ def _read_stdout(run, proc, state):
                 publish("run", run, force=False, key=run["id"])
                 continue
             elif kind == "result":
-                run["results"].append(ev)
+                run["seq"] = run.get("seq", 0) + 1
+                run["results"].append(dict(ev, seq=run["seq"]))     # seq: the order they were found in
+                _rerank(run)
+            elif kind == "unresult":                                  # a live preview that a better moment pushed out
+                run["results"] = [r for r in run["results"] if r["jpg"] != ev["jpg"]]
+                _rerank(run)
+            elif kind == "results":                                   # the final ranking replaces the live list
+                old = {r["video"] + "@" + str(r["offset"]): r.get("seq") for r in run["results"]}
+                run["results"] = [dict(r, seq=old.get(r["video"] + "@" + str(r["offset"]))) for r in ev["items"]]
+                run["rv"] = run.get("rv", 0) + 1
             elif kind == "done":
                 state["done"] = True
                 run["saved"] = ev["saved"]
-            if kind == "result":
+            if kind in ("result", "unresult", "results"):
                 save()
         publish("run", run)
+
+
+def _rerank(run):
+    """Live results arrive unranked: number them by score, best first (the final list carries its own ranks)."""
+    run["results"].sort(key=lambda r: -r["score"])
+    for i, r in enumerate(run["results"], 1):
+        r["rank"] = i
+    run["rv"] = run.get("rv", 0) + 1
 
 
 def _read_stderr(run, proc):

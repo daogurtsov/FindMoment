@@ -140,7 +140,62 @@ def producer(videos, every, batch, q, use_hw=False, cache_dir=None):
         q.put(None)
 
 
-def speech_filter(cands, videos, args, cache_dir, want):
+class Live:
+    """While the scan runs: keep the best `want` moments found so far and export each one as soon as it enters the
+    list (a worker thread does the ffmpeg work); remove it again if a better moment pushes it out.
+    The final ranking in main() reconciles the files, so this only has to be good, not exact."""
+
+    def __init__(self, want, min_gap, floor, make, drop):
+        self.want, self.gap, self.floor = want, min_gap, floor
+        self.make, self.drop = make, drop
+        self.items = []                              # {"s", "vi", "t", "dead", "res"}
+        self.q = queue.Queue()
+        threading.Thread(target=self._work, daemon=True).start()
+
+    def low(self):
+        """Frames scoring below this cannot enter the list."""
+        return self.floor if len(self.items) < self.want else max(self.floor, min(i["s"] for i in self.items))
+
+    def offer(self, vi, cands):
+        for s, t in sorted(cands, reverse=True):
+            near = [i for i in self.items if i["vi"] == vi and abs(i["t"] - t) < self.gap]
+            if any(i["s"] >= s for i in near):
+                continue
+            if not near and len(self.items) >= self.want and s <= min(i["s"] for i in self.items):
+                continue
+            for i in near:
+                self._evict(i)
+            item = {"s": s, "vi": vi, "t": t, "dead": False, "res": None}
+            self.items.append(item)
+            self.q.put(("add", item))
+            while len(self.items) > self.want:
+                self._evict(min(self.items, key=lambda i: i["s"]))
+
+    def _evict(self, item):
+        item["dead"] = True
+        self.items.remove(item)
+        self.q.put(("del", item))
+
+    def _work(self):
+        while True:
+            kind, item = self.q.get()
+            try:
+                if kind == "add" and not item["dead"]:      # evicted before its turn: nothing was written
+                    item["res"] = self.make(item["s"], item["vi"], item["t"])
+                elif kind == "del" and item["res"]:
+                    self.drop(item["res"])
+            except Exception as e:  # noqa: BLE001 - a failed preview must never stop the search
+                print(f"live preview failed: {type(e).__name__}: {e}", file=sys.stderr)
+            finally:
+                self.q.task_done()
+
+    def finish(self):
+        """Wait for the export queue; -> {(video, t): result} of the moments that are on disk."""
+        self.q.join()
+        return {(i["vi"], i["t"]): i["res"] for i in self.items if i["res"]}
+
+
+def speech_filter(cands, videos, args, cache_dir, want, on_keep=None):
     """AND condition: keep candidate frames (best picture score first) whose words were said near that moment.
 
     Videos are transcribed one at a time, only when a candidate needs them, and the loop stops as soon as `want`
@@ -187,6 +242,8 @@ def speech_filter(cands, videos, args, cache_dir, want):
         if m:
             kept.append((score, vi, t))
             said[(vi, t)] = m
+            if on_keep:
+                on_keep(len(kept), (score, vi, t), m)    # show it right away
             if len(kept) >= want:
                 break
     if not common.EVENTS:
@@ -281,6 +338,51 @@ def main():
     threading.Thread(target=producer, args=(videos, args.every, args.batch, q, args.hw, cache_dir), daemon=True).start()
 
     hits = []  # (score, video index, time)
+    if args.num is not None:
+        want = args.num
+    elif args.threshold is not None:
+        want = args.max
+    else:
+        want = 20
+    run_dir.mkdir(parents=True, exist_ok=True)
+    meta = {"prompt": args.text, "folder": str(args.folder.resolve())}
+    if args.say.strip():
+        meta["say"] = args.say
+    (run_dir / "run.json").write_text(json.dumps(meta))
+
+    def export_hit(rank, s, vi, t, m=None, announce=True):
+        """Save the frame and the clip of one moment -> its result dict, or None if ffmpeg failed."""
+        v = videos[vi]
+        when = datetime.fromtimestamp(recording_start(v) + t)
+        base = f"{rank:02d}_{s:.3f}_{when:%Y-%m-%d_%H-%M-%S}_{v.stem}"
+        try:
+            save_frame(v, t, run_dir / f"{base}.jpg")
+            cut_clip(v, t, args.pad, run_dir / f"{base}.mp4")
+        except subprocess.CalledProcessError:
+            for ext in (".jpg", ".mp4"):  # drop half-written files
+                (run_dir / f"{base}{ext}").unlink(missing_ok=True)
+            print(f"failed to export {v.name} @ {stamp(t)}, skipped", file=sys.stderr)
+            return None
+        res = dict(rank=rank, score=round(s, 4), when=f"{when:%Y-%m-%d %H:%M:%S}", video=str(v),
+                   offset=round(t, 1), jpg=f"{base}.jpg", mp4=f"{base}.mp4")
+        if m:
+            res.update(snippet=m["snippet"], marks=m["marks"])
+        if announce:
+            if common.EVENTS:
+                emit("result", **res)
+            else:
+                print(f"{s:.3f}  {when:%Y-%m-%d %H:%M:%S}  {v}  @ {stamp(t)}" + (f'  "{m["snippet"]}"' if m else ""))
+        return res
+
+    def drop_result(res):
+        for k in ("jpg", "mp4"):
+            (run_dir / res[k]).unlink(missing_ok=True)
+        emit("unresult", jpg=res["jpg"])
+
+    live = None
+    if common.EVENTS and not args.say.strip():       # picture only: moments appear on the page while the scan runs
+        live = Live(want, args.min_gap, args.threshold if args.threshold is not None else -1e9,
+                    lambda s, vi, t: export_hit(0, s, vi, t), drop_result)
     emit("stage", name="scanning")
     with torch.no_grad():
         if len(proc.tokenizer(args.text)["input_ids"]) > 77:
@@ -309,8 +411,12 @@ def main():
                 f = torch.nn.functional.normalize(model.get_image_features(pixel_values=(x - mean) / std), dim=-1)
                 if cache_dir is not None:
                     pending.setdefault(vi, []).append(f.cpu().numpy())
-            for k, s in enumerate((f @ qv).float().cpu().tolist()):
+            scores = (f @ qv).float().cpu().tolist()
+            for k, s in enumerate(scores):
                 hits.append((s, vi, (start + k) * args.every))
+            if live:
+                lo = live.low()
+                live.offer(vi, [(s, (start + k) * args.every) for k, s in enumerate(scores) if s >= lo])
             if common.EVENTS:
                 emit("progress", index=vi + 1, total=len(videos), video=videos[vi].name)
             else:
@@ -321,51 +427,40 @@ def main():
             emit("cache", reused=reused, computed=computed)
 
     # best first; dedupe stops as soon as enough distinct moments are kept (a hit can only be suppressed by a better one)
-    if args.num is not None:
-        want = args.num
-    elif args.threshold is not None:
-        want = args.max
+    if args.num is None and args.threshold is not None:
         hits = [h for h in hits if h[0] >= args.threshold]
-    else:
-        want = 20
-    said = {}                                        # (video index, time) -> speech match, for --say
+    said, shown = {}, {}                             # said: (video, t) -> speech match; shown: already exported live                                        # (video index, time) -> speech match, for --say
     if args.say.strip():
         hits = dedupe(hits, args.min_gap, limit=max(args.candidates, want))
-        hits, said = speech_filter(hits, videos, args, cache_dir, want)
+        def show(rank, h, m):
+            res = export_hit(rank, h[0], h[1], h[2], m)
+            if res:
+                shown[(h[1], h[2])] = res
+        hits, said = speech_filter(hits, videos, args, cache_dir, want, on_keep=show)
     else:
         hits = dedupe(hits, args.min_gap, limit=want)
     hits.sort(key=lambda h: -h[0])
 
-    run_dir.mkdir(parents=True, exist_ok=True)
-    meta = {"prompt": args.text, "folder": str(args.folder.resolve())}
-    if args.say.strip():
-        meta["say"] = args.say
-    (run_dir / "run.json").write_text(json.dumps(meta))
     emit("stage", name="exporting")
+    on_disk = live.finish() if live else dict(shown)   # moments already written while searching
     saved, results = 0, []
     for rank, (s, vi, t) in enumerate(hits, 1):
-        v = videos[vi]
-        when = datetime.fromtimestamp(recording_start(v) + t)
-        base = f"{rank:02d}_{s:.3f}_{when:%Y-%m-%d_%H-%M-%S}_{v.stem}"
         emit("export", done=rank - 1, total=len(hits))
-        try:
-            save_frame(v, t, run_dir / f"{base}.jpg")
-            cut_clip(v, t, args.pad, run_dir / f"{base}.mp4")
+        res = on_disk.pop((vi, t), None)
+        if res and res["rank"] != rank:                # a live preview: take its final place in the ranking
+            old = res
+            res = dict(res, rank=rank, jpg=old["jpg"].replace(f"{old['rank']:02d}_", f"{rank:02d}_", 1),
+                       mp4=old["mp4"].replace(f"{old['rank']:02d}_", f"{rank:02d}_", 1))
+            for k in ("jpg", "mp4"):
+                os.replace(run_dir / old[k], run_dir / res[k])
+        elif not res:
+            res = export_hit(rank, s, vi, t, said.get((vi, t)), announce=live is None)
+        if res:
             saved += 1
-            res = dict(rank=rank, score=round(s, 4), when=f"{when:%Y-%m-%d %H:%M:%S}", video=str(v),
-                       offset=round(t, 1), jpg=f"{base}.jpg", mp4=f"{base}.mp4")
-            m = said.get((vi, t))
-            if m:
-                res.update(snippet=m["snippet"], marks=m["marks"])
             results.append(res)
-            if common.EVENTS:
-                emit("result", **res)
-            else:
-                print(f"{s:.3f}  {when:%Y-%m-%d %H:%M:%S}  {v}  @ {stamp(t)}" + (f'  "{m["snippet"]}"' if m else ""))
-        except subprocess.CalledProcessError:
-            for ext in (".jpg", ".mp4"):  # drop half-written files
-                (run_dir / f"{base}{ext}").unlink(missing_ok=True)
-            print(f"failed to export {v.name} @ {stamp(t)}, skipped", file=sys.stderr)
+    for res in on_disk.values():                       # previews that did not make the final list
+        drop_result(res)
+    emit("results", items=results)                     # the page replaces what it showed with this final list
     if args.say.strip():
         (run_dir / "results.json").write_text(json.dumps(results))
     print(f"{saved}/{len(hits)} moment(s) saved to {run_dir}", file=sys.stderr)

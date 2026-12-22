@@ -174,6 +174,16 @@
         <small id="textHint">A short, photo-style description in English works best.</small>
       </label>
 
+      <fieldset class="field" data-only="picture"><legend>And these words were said <i>(optional)</i></legend>
+        <input type="text" name="say" placeholder="milk, dinner is ready">
+        <small>Keep only frames where these words are also spoken near that moment. Separate words or phrases with commas.</small>
+        <div class="row"><span>Language</span><input type="text" name="say_lang" value="auto" list="langs" style="width:120px"></div>
+        <small>auto, a code such as en, ru or he, or a list such as ru,en. Naming the language is faster and more accurate.</small>
+        <div class="row"><span>within</span><input type="number" name="say_window" value="5" min="0.5" max="600" step="any" style="width:70px"><span>seconds of the frame</span></div>
+        <div class="row"><span>check the best</span><input type="number" name="candidates" value="200" min="1" max="5000" style="width:80px"><span>picture matches</span></div>
+        <small>Speech is transcribed only for videos that have candidate frames, newest matches first. Raise the number if too few frames pass.</small>
+      </fieldset>
+
       <div class="field"><span>Videos folder</span>
         <div class="row"><input type="text" name="folder" placeholder="/Users/you/Videos" required><button type="button" class="btn" id="browse">Browse…</button></div>
         <small>Subfolders are searched too.</small>
@@ -202,18 +212,10 @@
         <small>An evening range like 22:00 to 02:00 wraps past midnight.</small>
       </fieldset>
 
-      <fieldset class="field" data-only="picture"><legend>And these words were said <i>(optional)</i></legend>
-        <input type="text" name="say" placeholder="milk, dinner is ready">
-        <small>Keep only frames where these words are also spoken near that moment. Separate words or phrases with commas.</small>
-        <div class="row"><span>within</span><input type="number" name="say_window" value="5" min="0.5" max="600" step="any" style="width:70px"><span>seconds of the frame</span></div>
-        <div class="row"><span>check the best</span><input type="number" name="candidates" value="200" min="1" max="5000" style="width:80px"><span>picture matches</span></div>
-        <small>Speech is transcribed only for videos that have candidate frames, newest matches first. Raise the number if too few frames pass.</small>
-      </fieldset>
-
       <fieldset class="field" data-only="speech" data-also="say" hidden><legend>Speech recognition</legend>
-        <div class="row"><span>Language</span><input type="text" name="lang" value="auto" list="langs" style="width:120px"></div>
+        <div class="row" data-only="speech"><span>Language</span><input type="text" name="lang" value="auto" list="langs" style="width:120px"></div>
         <datalist id="langs"><option value="auto"><option value="en"><option value="ru"><option value="he"><option value="ru,en"></datalist>
-        <small>auto, a code such as en, ru or he, or a list such as ru,en. Naming the language is faster and more accurate.</small>
+        <small data-only="speech">auto, a code such as en, ru or he, or a list such as ru,en. Naming the language is faster and more accurate.</small>
         <div class="row"><span>Model</span>
           <select name="model"><option value="tiny">tiny (fastest)</option><option value="base">base</option><option value="small" selected>small (recommended)</option><option value="medium">medium</option><option value="large-v3-turbo">large-v3-turbo (best, slow)</option></select></div>
         <div class="row"><span>Speed</span>
@@ -363,12 +365,13 @@ function scheduleRender() {
 // ---- results the user has already opened (kept in this browser), shown with a green frame
 const viewed = new Set();
 try { for (const k of JSON.parse(localStorage.getItem("fm.viewed") || "[]")) viewed.add(k); } catch {}
-const viewedKey = (id, x) => `${id}/${x.jpg}`;
+const viewedKey = (id, x) => `${id}/${x.video}@${x.offset}`;      // stable: the files are renamed when a run finishes
+const legacyKey = (id, x) => `${id}/${x.jpg}`;                     // marks saved by earlier versions
+const isViewed = (id, x) => viewed.has(viewedKey(id, x)) || viewed.has(legacyKey(id, x));
 function saveViewed() { try { localStorage.setItem("fm.viewed", JSON.stringify([...viewed])); } catch {} }
 function markViewed(id, x) {
-  const k = viewedKey(id, x);
-  if (viewed.has(k)) return;
-  viewed.add(k); saveViewed(); scheduleRender();
+  if (isViewed(id, x)) return;
+  viewed.add(viewedKey(id, x)); saveViewed(); scheduleRender();
 }
 function forgetViewed(id) {
   for (const k of [...viewed]) if (k.startsWith(id + "/")) viewed.delete(k);
@@ -376,12 +379,14 @@ function forgetViewed(id) {
 }
 
 // ---- order of the results of a run: best match (as found), or by the recording date and time
-let sortMode = "score";
-try { sortMode = localStorage.getItem("fm.sort") || "score"; } catch {}
+let sortMode = "newest";
+try { sortMode = localStorage.getItem("fm.sort") || "newest"; } catch {}
 const whenKey = x => /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(x.when || "") ? x.when : null;   // old imports may have no date
 function sortedResults(r) {
   const a = [...r.results];
   if (sortMode === "score") return a.sort((p, q) => p.rank - q.rank);
+  // while a run is still searching, the newest find goes first so it is seen at once; the date order comes when it ends
+  if (r.status === "running" && a.some(x => x.seq)) return a.sort((p, q) => (q.seq || 0) - (p.seq || 0));
   const newest = sortMode === "newest";
   return a.sort((p, q) => {
     const x = whenKey(p), y = whenKey(q);
@@ -523,7 +528,7 @@ function buildDetail(r) {
     sortSel: h("select", { "aria-label": "Sort results", onchange: e => {
       sortMode = e.target.value; try { localStorage.setItem("fm.sort", sortMode); } catch {}
       gridKey = ""; scheduleRender();
-    } }, h("option", { value: "score", text: "Best match" }), h("option", { value: "newest", text: "Newest first" }), h("option", { value: "oldest", text: "Oldest first" })),
+    } }, h("option", { value: "newest", text: "Newest first" }), h("option", { value: "oldest", text: "Oldest first" }), h("option", { value: "score", text: "Best match" })),
   };
   D.viewedInfo = h("span", { class: "vinfo" });
   D.resetViewed = h("button", { class: "btn small", type: "button", onclick: () => { forgetViewed(D.id); scheduleRender(); } }, "Reset viewed");
@@ -583,10 +588,10 @@ function renderDetail() {
 
   D.sortBar.hidden = r.results.length < 2;
   D.sortSel.value = sortMode;
-  const key = r.id + ":" + r.results.length + ":" + sortMode;
+  const key = r.id + ":" + r.results.length + ":" + (r.rv || 0) + ":" + sortMode + ":" + r.status;
   if (key !== gridKey) {
     gridKey = key;
-    D.grid.replaceChildren(...sortedResults(r).map((x, i) => h("button", { class: "tile", type: "button", "data-key": viewedKey(r.id, x), onclick: () => openLightbox(r.id, i) },
+    D.grid.replaceChildren(...sortedResults(r).map((x, i) => h("button", { class: "tile", type: "button", "data-key": viewedKey(r.id, x), "data-old": legacyKey(r.id, x), onclick: () => openLightbox(r.id, i) },
       h("img", { src: `/files/${r.id}/${encodeURIComponent(x.jpg)}`, loading: "lazy", alt: x.when }),
       h("span", { class: "rank", text: "#" + x.rank }), h("span", { class: "seen", text: "✓ viewed" }), h("span", { class: "play", text: "▶ clip" }),
       h("div", { class: "cap" }, h("span", { text: x.when }), h("b", { text: x.score.toFixed(3) })),
@@ -594,7 +599,7 @@ function renderDetail() {
   }
   let seen = 0;
   for (const t of D.grid.children) {
-    const v = viewed.has(t.dataset.key);
+    const v = viewed.has(t.dataset.key) || viewed.has(t.dataset.old);
     t.classList.toggle("viewed", v);
     if (v) seen++;
   }
@@ -683,7 +688,7 @@ document.addEventListener("keydown", e => {
 
 // ------------------------------------------------------------------ form
 const form = $("#form");
-const FIELDS = ["say", "say_window", "candidates", "engine", "speed", "lang", "model", "match", "all_terms", "window", "index", "vocab",
+const FIELDS = ["say", "say_lang", "say_window", "candidates", "engine", "speed", "lang", "model", "match", "all_terms", "window", "index", "vocab",
                 "text", "folder", "mode", "num", "threshold", "max", "date_from", "date_to", "time_from", "time_to",
                 "sampling", "sampling_mode", "pad", "min_gap", "no_cache", "hw"];
 
