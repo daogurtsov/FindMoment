@@ -1,6 +1,8 @@
 # FindMoment
 
-Search your videos by describing a moment in plain English, or by words that were said.
+**Context search for big video libraries, for free.** Describe a moment in plain English, or search for words
+that were said, or both, and get the exact frames and clips. It runs on your own computer with small open
+models: no cloud service, no API key, no per-minute or per-query fees, and nothing is uploaded.
 
 ```
 findmoment.py "a person standing in the kitchen" ~/Videos --date 2026-10-29 --time 06:00-09:00 -n 10
@@ -11,8 +13,20 @@ FindMoment samples frames from your videos, scores them against your text with
 video clip (`.mp4`)**, named with the real recording date and time. It runs entirely on your machine: no
 video, frame or prompt ever leaves your computer (the CLIP model is downloaded once from Hugging Face).
 
-It was built for large folders of security-camera clips (tens of thousands of one-minute files), so it
-caches embeddings: the first scan of a video is the slow one, every later search over it takes seconds.
+## The goal
+
+Finding one moment in tens of thousands of hours of footage should not need an expensive video-understanding
+model or a subscription. FindMoment gets there with cheap, local building blocks and by never doing the same
+work twice:
+
+- **Pictures:** one small CLIP model turns sampled frames into vectors. Each video is embedded once and cached,
+  so the first scan of a library is the slow one and every later search over it takes seconds.
+- **Speech:** Whisper transcribes a video once and stores the words in a local database, so later searches are instant.
+- **Both together:** the cheap picture search narrows millions of frames to a few hundred candidates, and the
+  slower speech recognition runs only on the videos that contain a candidate. That keeps the combination
+  affordable on a laptop.
+- **Built for big folders:** it was made for security-camera libraries (tens of thousands of one-minute files),
+  searches the newest videos first, and shows results while it is still searching.
 
 ![FindMoment web GUI: filters, live runs and history, results grid with previews](docs/screenshot.png)
 *The web GUI: filters, live runs and history, and a results grid with previews.*
@@ -27,7 +41,9 @@ caches embeddings: the first scan of a video is the slow one, every later search
 - **Newest first:** videos are searched from the most recent to the oldest.
 - **Speech search** (`findspeech.py`): find the moment someone said a word or phrase, using Whisper. Works in many languages, same filters and same frame + clip output. See below.
 - **Picture AND speech** (`findmoment.py --say`): find frames that match a description *and* where given words are spoken at that moment.
+- **Live results:** matches appear in the GUI (and as events for scripts) while the search is still running, and are re-ranked as better ones are found. When it ends, the results are sorted by date.
 - **Local web GUI:** start several searches at once, watch progress and status of each, preview results, keep a history.
+- **Free and private:** open models on your own machine, no account, no API key, no uploads.
 
 ## Install
 
@@ -106,7 +122,9 @@ findmoment.py "a woman in the kitchen" ~/Videos --say "dinner, milk" --say-windo
 - Results are ranked by picture score and show the recognised sentence with the matched words highlighted.
 - Other options: `--say-lang`, `--say-model`, `--say-vocab`, `--say-match exact`, `--say-index off` (use only
   transcripts that already exist), `--say-beam 1` and `--say-device mps` (faster, see Speed below).
-- In the web GUI, type the words in **And these words were said** in By picture mode; the speech settings appear.
+- Frames that pass the speech check appear in the GUI one by one. Candidates are checked best-first, so the
+  slow part (transcribing) is spent only where the picture already matches.
+- In the web GUI, type the words in **And these words were said** (under the description, with its own language field) in By picture mode; the speech settings appear.
 
 ### How speech search works
 
@@ -164,7 +182,7 @@ transcripts ahead of time.
 
 Standard library only, listens on `127.0.0.1` only. Every search is its own process, so you can run several
 at once. You get a filter form with a folder browser, live progress and status per run, image previews with
-clip playback, a **By picture / By speech** switch (speech adds language, model, matching and transcript options, and highlights the recognised words), and a history of earlier runs (including result folders made from the command line) that you
+clip playback, **live results** that show up while a search is still running (newest find first, then sorted by date, newest first by default; you can also sort oldest first or by best match), green frames on results you already opened, a **Restart** button, a **By picture / By speech** switch (speech adds language, model, matching and transcript options, and highlights the recognised words; an optional **And these words were said** filter combines both), and a history of earlier runs (including result folders made from the command line) that you
 can clear, with or without deleting the files.
 
 ## How well does it work?
