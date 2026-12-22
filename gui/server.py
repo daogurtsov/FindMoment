@@ -108,12 +108,13 @@ def import_existing():
                             "offset": offset, "jpg": f.name, "mp4": f.stem + ".mp4"})
         if not results:
             continue
-        text, folder, engine = m[3].replace("-", " "), "", "picture"  # folder names only keep a shortened prompt
+        text, folder, engine, say = m[3].replace("-", " "), "", "picture", ""  # folder names only keep a shortened prompt
         try:  # newer runs record the full prompt next to their results
             meta = json.loads((d / "run.json").read_text())
             text, folder = str(meta.get("prompt") or text), str(meta.get("folder") or "")
             engine = "speech" if meta.get("engine") == "speech" else "picture"
-            if engine == "speech":  # keep what was said around each hit
+            say = str(meta.get("say") or "")
+            if engine == "speech" or say:  # keep what was said around each hit
                 extra = {r["jpg"]: r for r in json.loads((d / "results.json").read_text())}
                 for r in results:
                     r.update({k: extra[r["jpg"]][k] for k in ("snippet", "marks") if k in extra.get(r["jpg"], {})})
@@ -123,7 +124,7 @@ def import_existing():
         rid = m[4] or secrets.token_hex(4)
         while rid in RUNS:
             rid = secrets.token_hex(4)
-        RUNS[rid] = {"id": rid, "params": {"text": text, "folder": folder, "engine": engine}, "imported": True, "status": "done",
+        RUNS[rid] = {"id": rid, "params": {"text": text, "folder": folder, "engine": engine, **({"say": say} if say else {})}, "imported": True, "status": "done",
                      "stage": None, "progress": None, "export": None, "results": results, "run_dir": key,
                      "created": created, "started": created, "finished": created, "error": None, "log": [],
                      "cache": None, "videos": None, "saved": len(results)}
@@ -164,6 +165,56 @@ def _date(p, key):
         raise ValueError("Dates must look like YYYY-MM-DD")
 
 
+def _speech_opts(p, norm, say):
+    """Validate the speech-recognition settings, add them to `norm` and return the command-line options.
+
+    say=False: options of findspeech.py (speech search). say=True: the --say-* options of findmoment.py
+    (speech used as an extra AND condition on a picture search).
+    """
+    pre = "--say-" if say else "--"
+    opts = []
+    index = p.get("index") if p.get("index") in ("auto", "only", "off") else "auto"
+    if say and index == "only":
+        index = "auto"                                 # "only transcribe" makes no sense next to a picture search
+    norm["index"] = index
+    opts += [pre + "index", index]
+    lang = re.sub(r"\s+", "", str(p.get("lang") or "auto").lower()) or "auto"
+    if not re.fullmatch(r"auto|[a-z]{2,3}(,[a-z]{2,3})*", lang):
+        raise ValueError("Language must be 'auto', a code such as en, or a list such as ru,en")
+    model = str(p.get("model") or "small")
+    if not re.fullmatch(r"[\w.\-]{2,40}", model):
+        raise ValueError("Invalid model name")
+    opts += [pre + "lang", lang, pre + "model", model]
+    norm.update(lang=lang, model=model)
+    vocab = str(p.get("vocab") or "").strip()[:300]
+    if vocab:
+        opts.append(f"{pre}vocab={vocab}")             # "=" form: a value starting with "-" stays a value
+        norm["vocab"] = vocab
+    speed = p.get("speed") if p.get("speed") in ("accurate", "fast", "gpu") else "accurate"
+    if speed == "fast":
+        opts += [pre + "beam", "1"]
+    elif speed == "gpu":
+        opts += [pre + "device", "mps"]
+    if speed != "accurate":
+        norm["speed"] = speed
+    if p.get("match") == "exact":
+        opts += [pre + "match", "exact"]
+        norm["match"] = "exact"
+    if say:
+        win = _num(p, "say_window", 5, 0.5, 600, float, "Speech window")
+        cand = _num(p, "candidates", 200, 1, 5000, int, "Candidate frames")
+        opts += ["--say-window", str(win), "--candidates", str(cand)]
+        norm.update(say_window=win, candidates=cand)
+        if p.get("all_terms"):
+            opts.append("--say-all")
+            norm["all_terms"] = True
+    elif p.get("all_terms"):
+        win = _num(p, "window", 30, 1, 3600, float, "Window")
+        opts += ["--all", "--window", str(win)]
+        norm.update(all_terms=True, window=win)
+    return opts
+
+
 def build_args(p):
     """Validate GUI parameters; return (findmoment options, normalized params)."""
     engine = "speech" if p.get("engine") == "speech" else "picture"
@@ -176,37 +227,14 @@ def build_args(p):
     folder = Path(str(p.get("folder") or "").strip()).expanduser()
     if not folder.is_dir():
         raise ValueError(f"Folder not found: {folder}")
+    say_text = str(p.get("say") or "").strip()[:500] if engine == "picture" else ""
     opts, norm = [], {"text": text, "folder": str(folder), "engine": engine}
 
     if engine == "speech":
-        norm["index"] = index
-        opts += ["--index", index]
-        lang = re.sub(r"\s+", "", str(p.get("lang") or "auto").lower()) or "auto"
-        if not re.fullmatch(r"auto|[a-z]{2,3}(,[a-z]{2,3})*", lang):
-            raise ValueError("Language must be 'auto', a code such as en, or a list such as ru,en")
-        model = str(p.get("model") or "small")
-        if not re.fullmatch(r"[\w.\-]{2,40}", model):
-            raise ValueError("Invalid model name")
-        opts += ["--lang", lang, "--model", model]
-        norm.update(lang=lang, model=model)
-        vocab = str(p.get("vocab") or "").strip()[:300]
-        if vocab:
-            opts += ["--vocab", vocab]
-            norm["vocab"] = vocab
-        speed = p.get("speed") if p.get("speed") in ("accurate", "fast", "gpu") else "accurate"
-        if speed == "fast":
-            opts += ["--beam", "1"]
-        elif speed == "gpu":
-            opts += ["--device", "mps"]
-        if speed != "accurate":
-            norm["speed"] = speed
-        if p.get("match") == "exact":
-            opts += ["--match", "exact"]
-            norm["match"] = "exact"
-        if p.get("all_terms"):
-            win = _num(p, "window", 30, 1, 3600, float, "Window")
-            opts += ["--all", "--window", str(win)]
-            norm.update(all_terms=True, window=win)
+        opts += _speech_opts(p, norm, say=False)
+    elif say_text:
+        opts += [f"--say={say_text}"] + _speech_opts(p, norm, say=True)
+        norm["say"] = say_text
 
     if engine == "speech" and index == "only":
         pass  # nothing to rank

@@ -140,6 +140,63 @@ def producer(videos, every, batch, q, use_hw=False, cache_dir=None):
         q.put(None)
 
 
+def speech_filter(cands, videos, args, cache_dir, want):
+    """AND condition: keep candidate frames (best picture score first) whose words were said near that moment.
+
+    Videos are transcribed one at a time, only when a candidate needs them, and the loop stops as soon as `want`
+    frames passed, so far fewer videos are transcribed than scanned. -> (hits, {(video index, t): match}).
+    """
+    import findspeech as fsp                         # only needed for --say; pulls in the speech code
+    terms = fsp.parse_query(args.say)
+    if not terms:
+        sys.exit("--say needs at least one word")
+    langs = None if args.say_lang.strip().lower() == "auto" else [x.strip().lower() for x in args.say_lang.split(",") if x.strip()]
+    lang_arg = ",".join(langs) if langs else "auto"
+    store = fsp.Store(":memory:" if cache_dir is None else cache_dir / "speech.db")
+    holder = {}
+
+    def transcriber():
+        if "t" not in holder:
+            emit("stage", name="loading model")
+            try:
+                holder["t"] = fsp.Transcriber(args.say_model, langs, args.say_vocab, min(8, os.cpu_count() or 4),
+                                              args.say_beam, "batch", args.say_device)
+            except Exception as e:  # noqa: BLE001 - nothing can be transcribed without the model
+                sys.exit(f"Could not load the Whisper model '{args.say_model}': {type(e).__name__}: {e}")
+            emit("stage", name="checking speech")
+        return holder["t"]
+
+    emit("stage", name="checking speech")
+    keys, kept, said, transcribed, checked = {}, [], {}, 0, 0
+    for n, (score, vi, t) in enumerate(cands, 1):
+        v = videos[vi]
+        checked = n
+        emit("progress", index=n, total=len(cands), video=v.name)
+        if not common.EVENTS:
+            print(f"\r[{n}/{len(cands)}] {v.name}   ", end="", file=sys.stderr)
+        if vi not in keys:                           # first candidate in this video: make sure it is transcribed
+            keys[vi] = fsp.video_key(v, args.say_model, lang_arg, args.say_vocab)
+            if args.say_index != "off" and keys[vi] not in store.done_keys([keys[vi]]):
+                try:
+                    fsp.transcribe_one(store, keys[vi], v, transcriber, args.say_model)
+                    transcribed += 1
+                except Exception as e:  # noqa: BLE001 - one bad file must not stop the run
+                    print(f"\nfailed to transcribe {v.name}: {type(e).__name__}: {e}", file=sys.stderr)
+        m = fsp.match_near(store, keys[vi], terms, t, args.say_window, args.say_match == "fuzzy",
+                           args.say_similarity, args.say_all)
+        if m:
+            kept.append((score, vi, t))
+            said[(vi, t)] = m
+            if len(kept) >= want:
+                break
+    if not common.EVENTS:
+        print(file=sys.stderr)
+    print(f"speech filter: {len(kept)} of {checked} candidate frame(s) matched, {transcribed} video(s) transcribed",
+          file=sys.stderr)
+    emit("summary", checked=checked, candidates=len(cands), matched=len(kept), transcribed=transcribed)
+    return kept, said
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("text", help="text prompt describing the moment")
@@ -176,6 +233,28 @@ def main():
     ap.add_argument("--events", action="store_true",
                     help="print progress and results as JSON lines on stdout (for the GUI)")
     ap.add_argument("-b", "--batch", type=int, default=64)
+    sg = ap.add_argument_group("speech filter (AND condition)",
+                               "Keep only frames where the given words are also SAID near that moment. "
+                               "Speech is transcribed only for the videos that have candidate frames.")
+    sg.add_argument("--say", default="", metavar="WORDS",
+                    help='words or phrases, comma separated, e.g. "milk, dinner is ready"; a frame is kept only if '
+                         "they are said within --say-window seconds of it")
+    sg.add_argument("--say-window", type=float, default=5.0, help="seconds before and after the frame (default 5)")
+    sg.add_argument("--say-all", action="store_true", help="require every comma-separated term, not just one")
+    sg.add_argument("--candidates", type=int, default=200,
+                    help="how many of the best picture matches to check for speech (default 200); "
+                         "raise it if too few frames pass")
+    sg.add_argument("--say-lang", default="auto", help="spoken language: auto, a code (ru), or a list (ru,en)")
+    sg.add_argument("--say-model", default="small", help="Whisper model: tiny, base, small (default), medium, ...")
+    sg.add_argument("--say-vocab", default="", help="names or unusual words to help recognition")
+    sg.add_argument("--say-match", choices=["fuzzy", "exact"], default="fuzzy",
+                    help="fuzzy tolerates recognition errors (default)")
+    sg.add_argument("--say-similarity", type=float, default=0.8, help="minimum spelling similarity for fuzzy (0.8)")
+    sg.add_argument("--say-index", choices=["auto", "off"], default="auto",
+                    help="auto: transcribe candidate videos that are not transcribed yet (default); "
+                         "off: use only transcripts that already exist")
+    sg.add_argument("--say-beam", type=int, default=5, help="Whisper beam size (5 default; 1 = faster, less exact)")
+    sg.add_argument("--say-device", choices=["cpu", "mps"], default="cpu", help="cpu, or mps = Apple GPU (about 10x faster)")
     args = ap.parse_args()
     common.EVENTS = args.events
     if args.rate is not None:
@@ -185,6 +264,8 @@ def main():
     elif args.every <= 0:
         ap.error("--every must be > 0")
 
+    if args.say.strip() and args.candidates < 1:
+        ap.error("--candidates must be at least 1")
     videos = find_videos(args.folder, args.out, args.date, args.time)
 
     slug = re.sub(r"[^\w]+", "-", args.text.lower()).strip("-")[:40] or "query"
@@ -241,17 +322,27 @@ def main():
 
     # best first; dedupe stops as soon as enough distinct moments are kept (a hit can only be suppressed by a better one)
     if args.num is not None:
-        hits = dedupe(hits, args.min_gap, limit=args.num)
+        want = args.num
     elif args.threshold is not None:
-        hits = dedupe([h for h in hits if h[0] >= args.threshold], args.min_gap, limit=args.max)
+        want = args.max
+        hits = [h for h in hits if h[0] >= args.threshold]
     else:
-        hits = dedupe(hits, args.min_gap, limit=20)
+        want = 20
+    said = {}                                        # (video index, time) -> speech match, for --say
+    if args.say.strip():
+        hits = dedupe(hits, args.min_gap, limit=max(args.candidates, want))
+        hits, said = speech_filter(hits, videos, args, cache_dir, want)
+    else:
+        hits = dedupe(hits, args.min_gap, limit=want)
     hits.sort(key=lambda h: -h[0])
 
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "run.json").write_text(json.dumps({"prompt": args.text, "folder": str(args.folder.resolve())}))
+    meta = {"prompt": args.text, "folder": str(args.folder.resolve())}
+    if args.say.strip():
+        meta["say"] = args.say
+    (run_dir / "run.json").write_text(json.dumps(meta))
     emit("stage", name="exporting")
-    saved = 0
+    saved, results = 0, []
     for rank, (s, vi, t) in enumerate(hits, 1):
         v = videos[vi]
         when = datetime.fromtimestamp(recording_start(v) + t)
@@ -261,15 +352,22 @@ def main():
             save_frame(v, t, run_dir / f"{base}.jpg")
             cut_clip(v, t, args.pad, run_dir / f"{base}.mp4")
             saved += 1
+            res = dict(rank=rank, score=round(s, 4), when=f"{when:%Y-%m-%d %H:%M:%S}", video=str(v),
+                       offset=round(t, 1), jpg=f"{base}.jpg", mp4=f"{base}.mp4")
+            m = said.get((vi, t))
+            if m:
+                res.update(snippet=m["snippet"], marks=m["marks"])
+            results.append(res)
             if common.EVENTS:
-                emit("result", rank=rank, score=round(s, 4), when=f"{when:%Y-%m-%d %H:%M:%S}", video=str(v),
-                     offset=round(t, 1), jpg=f"{base}.jpg", mp4=f"{base}.mp4")
+                emit("result", **res)
             else:
-                print(f"{s:.3f}  {when:%Y-%m-%d %H:%M:%S}  {v}  @ {stamp(t)}")
+                print(f"{s:.3f}  {when:%Y-%m-%d %H:%M:%S}  {v}  @ {stamp(t)}" + (f'  "{m["snippet"]}"' if m else ""))
         except subprocess.CalledProcessError:
             for ext in (".jpg", ".mp4"):  # drop half-written files
                 (run_dir / f"{base}{ext}").unlink(missing_ok=True)
             print(f"failed to export {v.name} @ {stamp(t)}, skipped", file=sys.stderr)
+    if args.say.strip():
+        (run_dir / "results.json").write_text(json.dumps(results))
     print(f"{saved}/{len(hits)} moment(s) saved to {run_dir}", file=sys.stderr)
     emit("done", saved=saved, total=len(hits), run_dir=str(run_dir.resolve()))
 

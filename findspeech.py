@@ -401,6 +401,40 @@ def snippet(store, key, seg, marked):
     return text, marks
 
 
+def transcribe_one(store, key, video, get_transcriber, model):
+    """Transcribe a single video into the store (used when a few specific videos are needed)."""
+    dur, audio, status = prepare(video)
+    if status != "ok":
+        store.save_video(key, video, dur, None, model, 0.0, status, [])
+        return status
+    lang, speech, words = get_transcriber().run(audio)
+    store.save_video(key, video, dur, lang, model, speech, "speech" if words else "nospeech", words)
+    return "ok"
+
+
+def match_near(store, key, terms, t, window, fuzzy=True, similarity=0.8, require_all=False, min_score=0.1):
+    """Were the words of `terms` said within `window` seconds of time `t` in transcript `key`?
+
+    -> None, or {"score", "snippet", "marks"} for the best match. With `require_all` every term must occur.
+    """
+    store.select([key])
+    vocab = store.vocabulary() if fuzzy else []
+    lo, hi = t - window, t + window
+    picks = []
+    for _, toks in terms:
+        near = [o for o in find_term(store, toks, vocab, fuzzy, similarity)
+                if o["score"] >= min_score and o["end"] >= lo and o["start"] <= hi]
+        if near:
+            picks.append(max(near, key=lambda o: o["score"]))
+        elif require_all:
+            return None
+    if not picks:
+        return None
+    best = max(picks, key=lambda p: p["score"])
+    text, marks = snippet(store, key, best["seg"], {i for p in picks for i in p["idxs"]})
+    return {"score": min(p["score"] for p in picks) if require_all else best["score"], "snippet": text, "marks": marks}
+
+
 # ------------------------------------------------------------------ main
 
 def build_parser():

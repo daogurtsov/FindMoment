@@ -26,6 +26,7 @@ caches embeddings: the first scan of a video is the slow one, every later search
 - **Embedding cache:** repeat searches over the same videos are near-instant. `--no-cache` to start fresh.
 - **Newest first:** videos are searched from the most recent to the oldest.
 - **Speech search** (`findspeech.py`): find the moment someone said a word or phrase, using Whisper. Works in many languages, same filters and same frame + clip output. See below.
+- **Picture AND speech** (`findmoment.py --say`): find frames that match a description *and* where given words are spoken at that moment.
 - **Local web GUI:** start several searches at once, watch progress and status of each, preview results, keep a history.
 
 ## Install
@@ -87,6 +88,25 @@ sound are skipped without running the model. Words are matched tolerantly (`--ma
 commas separate terms, `--all` requires every term within `--window` seconds. Saved moments contain the frame at
 the spoken word and a clip around it, plus the recognised sentence in `results.json`. Same `-d`, `-t`, `-n`,
 `--pad`, `--min-gap`, `--no-cache` as `findmoment.py`.
+
+### Picture AND speech
+
+Use speech as an extra condition on a picture search: first the best picture matches are found, then only the
+frames where your words were also said near that moment are kept.
+
+```
+findmoment.py "a woman in the kitchen" ~/Videos --say "dinner, milk" --say-window 5 --say-lang ru -n 10
+```
+
+- A frame is kept if a word or phrase from `--say` was said within `--say-window` seconds (default 5) before or
+  after it. `--say-all` requires every comma-separated term.
+- The best `--candidates` picture matches (default 200) are checked, best first, and the check stops as soon as
+  `-n` frames pass. Speech is transcribed **only for videos that contain a candidate frame**, one at a time, so
+  far fewer videos are transcribed than scanned. Raise `--candidates` if too few frames pass.
+- Results are ranked by picture score and show the recognised sentence with the matched words highlighted.
+- Other options: `--say-lang`, `--say-model`, `--say-vocab`, `--say-match exact`, `--say-index off` (use only
+  transcripts that already exist), `--say-beam 1` and `--say-device mps` (faster, see Speed below).
+- In the web GUI, type the words in **And these words were said** in By picture mode; the speech settings appear.
 
 ### How speech search works
 

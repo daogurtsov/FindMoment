@@ -202,7 +202,15 @@
         <small>An evening range like 22:00 to 02:00 wraps past midnight.</small>
       </fieldset>
 
-      <fieldset class="field" data-only="speech" hidden><legend>Speech recognition</legend>
+      <fieldset class="field" data-only="picture"><legend>And these words were said <i>(optional)</i></legend>
+        <input type="text" name="say" placeholder="milk, dinner is ready">
+        <small>Keep only frames where these words are also spoken near that moment. Separate words or phrases with commas.</small>
+        <div class="row"><span>within</span><input type="number" name="say_window" value="5" min="0.5" max="600" step="any" style="width:70px"><span>seconds of the frame</span></div>
+        <div class="row"><span>check the best</span><input type="number" name="candidates" value="200" min="1" max="5000" style="width:80px"><span>picture matches</span></div>
+        <small>Speech is transcribed only for videos that have candidate frames, newest matches first. Raise the number if too few frames pass.</small>
+      </fieldset>
+
+      <fieldset class="field" data-only="speech" data-also="say" hidden><legend>Speech recognition</legend>
         <div class="row"><span>Language</span><input type="text" name="lang" value="auto" list="langs" style="width:120px"></div>
         <datalist id="langs"><option value="auto"><option value="en"><option value="ru"><option value="he"><option value="ru,en"></datalist>
         <small>auto, a code such as en, ru or he, or a list such as ru,en. Naming the language is faster and more accurate.</small>
@@ -213,14 +221,14 @@
         <small>Apple GPU is about 10× faster and leaves the CPU free; fast CPU roughly halves the time. Both change some recognised words on noisy audio.</small>
         <div class="row"><span>Matching</span>
           <select name="match"><option value="fuzzy">tolerate recognition errors</option><option value="exact">exact words only</option></select></div>
-        <label class="check"><input type="checkbox" name="all_terms"><span><b>Every comma-separated term must be said</b><br><small>within <input type="number" class="inline-num" name="window" value="30" min="1" max="3600"> seconds of each other</small></span></label>
+        <label class="check"><input type="checkbox" name="all_terms"><span><b>Every comma-separated term must be said</b><br><small data-only="speech">within <input type="number" class="inline-num" name="window" value="30" min="1" max="3600"> seconds of each other</small></span></label>
       </fieldset>
 
-      <fieldset class="field" data-only="speech" hidden><legend>Transcripts</legend>
+      <fieldset class="field" data-only="speech" data-also="say" hidden><legend>Transcripts</legend>
         <select name="index">
           <option value="auto">Transcribe new videos, then search</option>
           <option value="off">Search only videos already transcribed (instant)</option>
-          <option value="only">Only transcribe, do not search</option>
+          <option value="only" id="optIndexOnly">Only transcribe, do not search</option>
         </select>
         <small>Transcribing is slow but done once per video: later searches over the same videos are instant.</small>
       </fieldset>
@@ -237,7 +245,7 @@
           <label class="field"><span>Clip length around the match</span><div class="row"><input type="number" name="pad" value="3" min="0" max="120" step="any" style="width:80px"><span>seconds before and after</span></div></label>
           <label class="field"><span>Minimum gap between results</span><div class="row"><input type="number" name="min_gap" value="5" min="0" max="3600" step="any" style="width:80px"><span>seconds (same video)</span></div></label>
           <label class="check"><input type="checkbox" name="no_cache"><span><b>Start without cache</b><br><small>Ignore saved results (frames or transcripts) and start from scratch. Slower.</small></span></label>
-          <label class="field" data-only="speech" hidden><span>Names or unusual words</span><input type="text" name="vocab" placeholder="Dima, Nastya"><small>Helps recognition spell them correctly.</small></label>
+          <label class="field" data-only="speech" data-also="say" hidden><span>Names or unusual words</span><input type="text" name="vocab" placeholder="Dima, Nastya"><small>Helps recognition spell them correctly.</small></label>
           <label class="check" data-only="picture"><input type="checkbox" name="hw"><span><b>Hardware video decoding</b><br><small>Helps with large high-bitrate video; slower on small clips.</small></span></label>
         </div>
       </details>
@@ -394,6 +402,9 @@ function progressInfo(r) {
     pi = { pct: r.export.total ? 100 * r.export.done / r.export.total : 100, text: `Saving frames and clips ${r.export.done}/${r.export.total}` };
   else if (r.stage === "scanning" && r.progress)
     pi = { pct: 100 * (r.progress.index - 1) / r.progress.total, text: `Scanning video ${r.progress.index}/${r.progress.total} · ${r.progress.video}` };
+  else if (r.stage === "checking speech" && r.progress)
+    pi = { pct: 100 * (r.progress.index - 1) / r.progress.total, text: `Checking speech on candidate frames ${r.progress.index}/${r.progress.total} · ${r.progress.video}` };
+  else if (r.stage === "checking speech") pi = { pct: null, text: "Checking speech…" };
   else if (r.stage === "transcribing" && r.progress)
     pi = { pct: 100 * (r.progress.index - 1) / r.progress.total, text: `Transcribing audio ${r.progress.index}/${r.progress.total} · ${r.progress.video}` };
   else if (r.stage === "transcribing") pi = { pct: null, text: "Transcribing audio…" };
@@ -412,21 +423,24 @@ function elapsed(r) {
 
 const INDEX_LABEL = { off: "only already transcribed", only: "transcribe only" };
 const runTitle = r => r.params.text || "Prepare transcripts (no search)";
+function speechChips(p, c) {
+  if (p.engine === "speech" && p.index !== "only") c.push(`best ${p.num}`);
+  if (p.say) c.push(`and said: ${p.say}`, `within ±${p.say_window} s`, `check ${p.candidates} candidates`);
+  if (p.lang) c.push(`language ${p.lang}`);
+  if (p.model) c.push(`model ${p.model}`);
+  if (p.speed === "fast") c.push("fast (greedy)");
+  if (p.speed === "gpu") c.push("Apple GPU");
+  if (p.match === "exact") c.push("exact words");
+  if (p.all_terms) c.push(p.engine === "speech" ? `all terms within ${p.window} s` : "all terms");
+  if (p.vocab) c.push(`names: ${p.vocab}`);
+  if (INDEX_LABEL[p.index] && p.engine === "speech") c.push(INDEX_LABEL[p.index]);
+  else if (p.say && p.index === "off") c.push("only already transcribed");
+}
 function summaryChips(p) {
   const c = [];
   if (p.engine === "speech") c.push("by speech");
   if (p.folder) c.push(basename(p.folder));
-  if (p.engine === "speech") {
-    if (p.index !== "only") c.push(`best ${p.num}`);
-    if (p.lang) c.push(`language ${p.lang}`);
-    if (p.model) c.push(`model ${p.model}`);
-    if (p.speed === "fast") c.push("fast (greedy)");
-    if (p.speed === "gpu") c.push("Apple GPU");
-    if (p.match === "exact") c.push("exact words");
-    if (p.all_terms) c.push(`all terms within ${p.window} s`);
-    if (p.vocab) c.push(`names: ${p.vocab}`);
-    if (INDEX_LABEL[p.index]) c.push(INDEX_LABEL[p.index]);
-  }
+  if (p.engine === "speech" || p.say) speechChips(p, c);
   if (p.mode && p.engine !== "speech") c.push(p.mode === "threshold" ? `score ≥ ${Number(p.threshold).toFixed(3)} (max ${p.max})` : `best ${p.num}`);
   if (p.date_from || p.date_to) c.push(`${p.date_from || "…"} → ${p.date_to || "…"}`);
   if (p.time_from) c.push(`${p.time_from}–${p.time_to}`);
@@ -552,7 +566,9 @@ function renderDetail() {
     if (sm && sm.searched < sm.videos) text += ` · searched ${sm.searched} of ${sm.videos} (the rest are not transcribed yet)`;
   }
   else if (r.status === "done") text = `Finished in ${fmtDur(elapsed(r))}` + (r.videos ? ` · ${r.videos} videos scanned` : "") +
-    (r.cache ? ` · ${r.cache.reused} from cache` : "") + (r.saved != null ? ` · ${r.saved} results` : "");
+    (r.cache ? ` · ${r.cache.reused} from cache` : "") +
+    (r.summary && r.summary.checked != null ? ` · ${r.summary.matched} of ${r.summary.checked} candidate frames matched the speech (${r.summary.transcribed} videos transcribed)` : "") +
+    (r.saved != null ? ` · ${r.saved} results` : "");
   else if (["failed", "interrupted"].includes(r.status)) { text = r.error || r.status; D.text.className = "text err"; }
   else if (r.status === "cancelled") text = `Cancelled after ${fmtDur(elapsed(r))}`;
   D.text.textContent = text;
@@ -587,6 +603,7 @@ function renderDetail() {
   D.none.hidden = r.results.length > 0 || running;
   D.none.textContent = r.params.index === "only" && r.status === "done" ? "Transcripts are ready. Start a search with “Search only videos already transcribed” to find words instantly."
     : r.status === "done" && r.params.engine === "speech" ? "Nobody said those words in the searched videos. Check the spelling, set the language, use fuzzy matching, or search more videos."
+    : r.status === "done" && r.params.say ? "No frame matched both the picture and the spoken words. Try more candidate frames, a wider window, fuzzy matching, the right language, or a looser description."
     : r.status === "done" ? "No moments matched. Try a lower score, a different description or more videos." : "No results saved for this run.";
   D.log.textContent = r.log.join("\n") || "(empty)";
   D.logBox.hidden = !r.log.length;
@@ -666,7 +683,7 @@ document.addEventListener("keydown", e => {
 
 // ------------------------------------------------------------------ form
 const form = $("#form");
-const FIELDS = ["engine", "speed", "lang", "model", "match", "all_terms", "window", "index", "vocab",
+const FIELDS = ["say", "say_window", "candidates", "engine", "speed", "lang", "model", "match", "all_terms", "window", "index", "vocab",
                 "text", "folder", "mode", "num", "threshold", "max", "date_from", "date_to", "time_from", "time_to",
                 "sampling", "sampling_mode", "pad", "min_gap", "no_cache", "hw"];
 
@@ -698,7 +715,13 @@ const TEXT_UI = {
 };
 function syncMode() {
   const eng = form.elements.engine.value;
-  document.querySelectorAll("[data-only]").forEach(e => { e.hidden = e.dataset.only !== eng; });
+  // speech settings also appear in picture mode once words to be said are entered (the AND filter)
+  const sayOn = eng === "picture" && form.elements.say.value.trim() !== "";
+  document.querySelectorAll("[data-only]").forEach(e => {
+    e.hidden = !(e.dataset.only === eng || (e.dataset.also === "say" && sayOn));
+  });
+  $("#optIndexOnly").disabled = eng !== "speech";
+  if (eng !== "speech" && form.elements.index.value === "only") form.elements.index.value = "auto";
   const [label, ph, hint] = TEXT_UI[eng];
   $("#textLabel").textContent = label; $("#textHint").textContent = hint; form.elements.text.placeholder = ph;
   const indexOnly = eng === "speech" && form.elements.index.value === "only";
